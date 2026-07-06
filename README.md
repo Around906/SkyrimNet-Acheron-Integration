@@ -1,0 +1,107 @@
+<h1 align="center">SkyrimNet Acheron Integration</h1>
+
+<p align="center">
+  <em>LLM-narrated "defeated, not dead" hold &amp; recovery for
+  AcheronNG +
+  <a href="https://goncalo22.github.io/SkyrimNet-GamePlugin/Installation%20Guide/skyrimnet-installation/">SkyrimNet</a>.</em>
+</p>
+
+> ⚠️ **Adult-adjacent content.** This addon manages a defeated/helpless hold state that other NSFW
+> addons (e.g. Baka Integration) can act on. It does not itself play sexual content.
+
+---
+
+## What it does
+
+This is an AcheronNG **consequence plugin**: when Acheron picks it for a combat defeat (competing
+fairly with other consequence mods like YameteKudasai, by priority/weight — it never monopolizes
+Acheron's own selection), it takes over the "what happens to this beaten actor now" moment and
+narrates it through SkyrimNet instead of silently teleporting/fading them.
+
+- **Holds & tracks** the downed actor (player or NPC), remembering who/what actually downed them —
+  for the player, via a real `OnHit` hook (ground truth), not just an AI-state snapshot.
+- **Narrates it**: fires an initial "X is down" SkyrimNet event naming concrete follow-up actions,
+  then periodic reminder cues (interval configurable) so a slow LLM turn doesn't let the moment go
+  silent.
+- **Recovery**, strictly via one of three conditions — no blanket time cap:
+  - Someone actually helps them up.
+  - The area clears out and stays clear for a configurable confirm window.
+  - The player holds a **get-up hotkey** (default `,`) for 3 seconds to attempt a self-rescue QTE —
+    works at any time while downed, independent of whatever else is happening narratively.
+- **Protects them** for the duration of the hold: temporarily forces `Essential` so a stray hit from
+  someone else doesn't kill them mid-scene, restored the moment they're released.
+- **Optional creature hand-off**: if a beast is nearby when a hold starts (or reopens on recovery,
+  at a configurable chance), it can hand the victim to a compatible creature-encounter pipeline
+  instead of just standing them back up.
+
+## What it does **not** do
+
+- It does **not** play any sex/struggle/escalation animation itself — that's the job of whatever
+  addon is registered to react to the hold (see **Recommended companion** below). Without one
+  installed, a downed actor just gets narrated, held safely, and eventually recovers.
+- It does **not** change AcheronNG's own defeat chance, thresholds, or who gets defeated instead of
+  killed — that's entirely Acheron's own settings. This mod only decides what happens *after*
+  Acheron has already chosen to spare someone.
+- It is **not** a standalone framework — it's an AcheronNG extension and does nothing without it.
+
+## Requirements
+
+**Core**
+- **AcheronNG** *(Nexus link TBD)* — the defeat-instead-of-death framework this extends
+- [SkyrimNet](https://goncalo22.github.io/SkyrimNet-GamePlugin/Installation%20Guide/skyrimnet-installation/) (+ SKSE64, [Address Library](https://www.nexusmods.com/skyrimspecialedition/mods/32444))
+- [PapyrusUtil](https://www.nexusmods.com/skyrimspecialedition/mods/13048) — used throughout for cross-session/cross-mod state
+
+**Optional (degrades gracefully if absent)**
+- **Acheron Extension Library** *(Nexus link TBD)* / [Flash Games – Struggling QTE](https://www.nexusmods.com/skyrimspecialedition/mods/121909) — powers the get-up hotkey's self-rescue minigame. Without it, the QTE simply fails to start (no crash) and that one recovery path is unavailable; HelpUp and the nobody-around timeout still work.
+- [powerofthree's Papyrus Extender](https://www.nexusmods.com/skyrimspecialedition/mods/22854) — used to force-close the get-up QTE's menu if something else interrupts it mid-attempt. Cosmetic without it.
+
+## Recommended companion
+
+**SkyrimNet Baka Integration** *(Nexus link TBD)* — the addon
+that actually plays paired struggle/escalation/sex-scene content on a downed victim. Install both
+for the full loop: Acheron holds and narrates the defeat, Baka supplies what the aggressor can
+actually *do* about it (grope/choke/struggle, escalate to a scene, capture, etc.), and creature
+encounters get handed between the two automatically.
+
+**They are independent, in both directions.** Each one checks whether the other is present
+(`SNBaka.Present`) and only ever talks to it through shared StorageUtil keys and mod events —
+never a hard script reference. Install just this one and downed actors are still tracked, narrated,
+protected, and recoverable; install just Baka and its own QTE-based defeats are still fully handled
+by itself. Install both and they hand a downed victim back and forth, coordinating on creature
+encounters too — but neither requires the other.
+
+## Installation
+
+1. Install AcheronNG, SkyrimNet, and PapyrusUtil above.
+2. Install this mod with your mod manager, let it win conflicts for its own files.
+3. Launch once so SkyrimNet loads the bundled trigger configs (`SKSE/Plugins/SkyrimNet/config/triggers/`) and Acheron registers the bundled consequence YAMLs (`SKSE/Acheron/Consequences/*/DownedSkyrimNet.yaml`).
+4. (Optional) Install Baka Integration for the full struggle/escalation loop.
+
+## Configuration (MCM)
+
+- **Enabled** — master on/off switch
+- **Reminder Cue Interval** — how often the "still downed" narrator reminder re-fires
+- **Proximity Check Interval** / **Recovery Confirm** / **Nearby Radius** — tune the "nobody's
+  around, they can stand up" timeout
+- **Get-Up Key** — rebind the self-rescue hotkey (default `,`, hold 3s)
+- **Creature Pounce On Recovery** — allow a nearby beast to re-engage instead of a clean recovery
+- **Creature Engagement Chance** — how often that hand-off is offered (0–100%)
+
+## Building from source
+
+Papyrus-only, no compiled plugin. Scripts are in `Scripts/Source/`
+(`SkyrimNet_AcheronIntegration.psc`, `SkyrimNet_AcheronIntegration_MCM.psc`,
+`Downed_SkyrimNet.psc`, `SNAcheron_PlayerAlias.psc`). To recompile you'll also need minimal compile
+stubs for the dependency APIs (`Acheron`, `SkyrimNetApi`, `StorageUtil`, `AELStruggle`,
+`SPE_Interface`, `SKI_ConfigBase`) on the compiler's import path — these aren't bundled here since
+they belong to their respective mods.
+
+## Credits
+
+- **AcheronNG** — the framework this extends
+- **SkyrimNet** — the narration/action-calling framework this speaks through
+- Frameworks — PapyrusUtil, Acheron Extension Library, powerofthree's Papyrus Extender
+
+## Links
+
+- Nexus: **[add link]**

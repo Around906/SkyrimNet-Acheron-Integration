@@ -1,0 +1,32 @@
+# ───────────── Papyrus source ─────────────
+# Ship OUR scripts (so others can read / improve / fork the logic), but NOT any third-party
+# compile stubs (Acheron, SkyrimNetApi, StorageUtil, AELStruggle, SPE_Interface, SKI_ConfigBase, …)
+# that might get copied in locally to recompile — those are minimal local declarations of other
+# mods' APIs, not ours to ship.
+Scripts/Source/*.psc
+!Scripts/Source/SkyrimNet_Acheron*.psc
+!Scripts/Source/Downed_SkyrimNet.psc
+!Scripts/Source/SNAcheron_PlayerAlias.psc
+
+# ───────────── Build tools / artifacts (NOT shipped) ─────────────
+compile.bat
+*.pdb
+*.log
+
+# ───────────── Local backups ─────────────
+*.zip
+*.rar
+*.7z
+*.bak
+*.bak_*
+Scripts/pex_backup*/
+
+# ───────────── Mod-manager / editor / agent local metadata ─────────────
+meta.ini
+.vscode/
+.claude/
+
+# ───────────── OS cruft ─────────────
+Thumbs.db
+desktop.ini
+.DS_Store
