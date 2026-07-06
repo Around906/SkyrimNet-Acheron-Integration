@@ -36,6 +36,36 @@ narrates it through SkyrimNet instead of silently teleporting/fading them.
   at a configurable chance), it can hand the victim to a compatible creature-encounter pipeline
   instead of just standing them back up.
 
+## What to expect
+
+Once it's installed, a "death" you'd normally never see again becomes a moment SkyrimNet can
+actually narrate and let characters react to. A few concrete scenarios:
+
+- **You lose a fight.** A bandit finally drops your health to zero — instead of the load-screen,
+  you collapse. SkyrimNet fires a cue naming the bandit as your aggressor and the beat resolves
+  narratively: they can talk to you, your follower might step in and negotiate on your behalf, or
+  nothing happens for a while and you just... lie there, genuinely helpless, until the area clears
+  or someone acts.
+- **You watch someone else lose one.** Two NPCs fight near you and one goes down — you're not
+  involved, but you'll see it narrated ("X stands over the beaten Y") and can choose to intervene
+  or just watch it play out.
+- **A beast is nearby when someone drops.** Instead of a clean recovery, there's a chance (tunable
+  in the MCM, off by default territory if you set it to 0) the downed victim gets handed to a
+  creature encounter instead of just standing back up — repeatable, so it can genuinely keep
+  happening as long as the chance keeps hitting and nothing resolves it.
+- **You're stuck and want out.** Nobody's helping you up and the scene's dragging — hold the get-up
+  key (`,` by default) for 3 seconds and take your chances on a self-rescue QTE. This works
+  regardless of what's narratively going on; it's your escape valve, not something the scene can
+  withhold from you.
+- **It doesn't always trigger.** AcheronNG chooses between every registered consequence (this mod,
+  YameteKudasai, others you have installed) by its own priority/weight — a defeat that would fit
+  this mod might get handled by a different one instead. That's intentional; this mod is a
+  participant in Acheron's system, not a replacement for it.
+- **With vs. without Baka Integration installed:** alone, a downed actor is tracked, narrated,
+  protected, and eventually recovers — nothing more happens to them. With Baka installed, whoever's
+  standing over them can actually act (grope, choke, struggle, escalate to a scene, capture, etc.);
+  this mod just supplies the "they're down and helpless" moment for that to happen in.
+
 ## What it does **not** do
 
 - It does **not** play any sex/struggle/escalation animation itself — that's the job of whatever
