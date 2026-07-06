@@ -11,6 +11,8 @@
 > ⚠️ **Adult-adjacent content.** This addon manages a defeated/helpless hold state that other NSFW
 > addons (e.g. Baka Integration) can act on. It does not itself play sexual content.
 
+See [CHANGELOG.md](CHANGELOG.md) for release history. Current version: **v1.0.0**.
+
 ---
 
 ## What it does

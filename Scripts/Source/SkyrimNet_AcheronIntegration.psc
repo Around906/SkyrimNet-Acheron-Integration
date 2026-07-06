@@ -314,10 +314,22 @@ EndFunction
 ; ===================== Acheron rescue hook =====================
 
 Event OnActorRescued(Actor akVictim)
-    If akVictim
-        StorageUtil.SetIntValue(akVictim, "SNAcheron.Held", 0)
-        _Trace("released " + akVictim)
+    If !akVictim
+        Return
     EndIf
+    ; AcheronNG fires this on ITS OWN schedule (its own internal defeat-duration clock), independent of
+    ; anything Baka is doing with this victim. If Baka still considers them a captive (SNBaka.Captive==1
+    ; -- set after an escalation scene or a Capture, cleared by Release/HelpUp/a genuine struggle-escape,
+    ; see _ForceRecover/_OnVictimWon), this rescue is premature: nothing in OUR narrative actually ended
+    ; the captivity. Redown them immediately so AcheronNG's own clock can't silently cut a captive loose
+    ; mid-scene-aftermath; Release/HelpUp/escaping remain the only real ways out.
+    If StorageUtil.GetIntValue(akVictim, "SNBaka.Captive", 0) == 1
+        _Trace("rescue for " + akVictim + " was premature (still SNBaka.Captive) -- redowning")
+        _DownActor(akVictim)
+        Return
+    EndIf
+    StorageUtil.SetIntValue(akVictim, "SNAcheron.Held", 0)
+    _Trace("released " + akVictim)
 EndEvent
 
 ; ===================== persistent hold-poll =====================
