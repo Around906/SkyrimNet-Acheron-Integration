@@ -47,9 +47,10 @@ narrates it through SkyrimNet instead of silently teleporting/fading them.
 ## Requirements
 
 **Core**
-- **AcheronNG** *(Nexus link TBD)* — the defeat-instead-of-death framework this extends
+- [AcheronNG](https://www.nexusmods.com/skyrimspecialedition/mods/175217) — the defeat-instead-of-death framework this extends. (Classic [Acheron](https://www.nexusmods.com/skyrimspecialedition/mods/108159) also exists — which one you want depends on your own setup; this integration was built and tested against **AcheronNG** specifically.)
 - [SkyrimNet](https://goncalo22.github.io/SkyrimNet-GamePlugin/Installation%20Guide/skyrimnet-installation/) (+ SKSE64, [Address Library](https://www.nexusmods.com/skyrimspecialedition/mods/32444))
 - [PapyrusUtil](https://www.nexusmods.com/skyrimspecialedition/mods/13048) — used throughout for cross-session/cross-mod state
+- **SkyUI** or **MCM Helper** *(Nexus link TBD)* — the MCM script (`SkyrimNet_AcheronIntegration_MCM.psc`) extends `SKI_ConfigBase`; without one of these it won't load and the in-game settings menu won't exist. (Not needed for the mod's core hold/recovery logic itself, only for the settings menu.)
 
 **Optional (degrades gracefully if absent)**
 - **Acheron Extension Library** *(Nexus link TBD)* / [Flash Games – Struggling QTE](https://www.nexusmods.com/skyrimspecialedition/mods/121909) — powers the get-up hotkey's self-rescue minigame. Without it, the QTE simply fails to start (no crash) and that one recovery path is unavailable; HelpUp and the nobody-around timeout still work.
