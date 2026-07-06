@@ -1,4 +1,6 @@
-<h1 align="center">SkyrimNet Acheron Integration</h1>
+<p align="center">
+  <img src="banner.svg" alt="SkyrimNet Acheron Integration" width="100%">
+</p>
 
 <p align="center">
   <em>LLM-narrated "defeated, not dead" hold &amp; recovery for

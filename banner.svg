@@ -1,0 +1,63 @@
+<svg width="1200" height="300" viewBox="0 0 1200 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="SkyrimNet Acheron Integration">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#12161d"/>
+      <stop offset="55%" stop-color="#1b2430"/>
+      <stop offset="100%" stop-color="#232b34"/>
+    </linearGradient>
+    <radialGradient id="ember" cx="12%" cy="88%" r="65%">
+      <stop offset="0%" stop-color="#c97c3d" stop-opacity="0.55"/>
+      <stop offset="35%" stop-color="#a85f34" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#a85f34" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c97c3d" stop-opacity="0"/>
+      <stop offset="15%" stop-color="#c97c3d" stop-opacity="0.9"/>
+      <stop offset="60%" stop-color="#c97c3d" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#c97c3d" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="pillFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2b3542"/>
+      <stop offset="100%" stop-color="#20272f"/>
+    </linearGradient>
+    <filter id="soften" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="300" fill="url(#bg)"/>
+  <rect width="1200" height="300" fill="url(#ember)"/>
+
+  <!-- drifting embers -->
+  <g fill="#e0a25c">
+    <circle cx="150" cy="230" r="2.6" opacity="0.75"/>
+    <circle cx="205" cy="150" r="1.7" opacity="0.55"/>
+    <circle cx="95"  cy="120" r="1.3" opacity="0.4"/>
+    <circle cx="260" cy="90"  r="1.6" opacity="0.35"/>
+    <circle cx="60"  cy="190" r="1.4" opacity="0.5"/>
+    <circle cx="320" cy="55"  r="1.1" opacity="0.28"/>
+  </g>
+
+  <!-- horizon line, quiet and low -->
+  <rect x="0" y="252" width="1200" height="1" fill="#3a4552" opacity="0.6"/>
+
+  <!-- wordmark -->
+  <text x="80" y="132" font-family="Georgia, 'Iowan Old Style', 'Palatino Linotype', serif"
+        font-size="26" letter-spacing="6" fill="#c97c3d" opacity="0.88">SKYRIMNET</text>
+  <text x="78" y="192" font-family="Georgia, 'Iowan Old Style', 'Palatino Linotype', serif"
+        font-size="58" font-weight="600" fill="#f2e9dc">Acheron Integration</text>
+
+  <rect x="80" y="214" width="460" height="3" fill="url(#rule)"/>
+
+  <text x="80" y="246" font-family="'Trebuchet MS', 'Segoe UI', sans-serif"
+        font-size="16" fill="#9aa7b4">Defeated, not dead — LLM-narrated holds &amp; recovery</text>
+
+  <!-- tag pills -->
+  <g font-family="'Trebuchet MS', 'Segoe UI', sans-serif" font-size="13" font-weight="700">
+    <rect x="792" y="246" width="164" height="30" rx="15" fill="url(#pillFill)" stroke="#c97c3d" stroke-opacity="0.55"/>
+    <text x="874" y="266" fill="#e8c99b" text-anchor="middle" letter-spacing="0.5">ACHERONNG EXT.</text>
+
+    <rect x="966" y="246" width="152" height="30" rx="15" fill="url(#pillFill)" stroke="#c97c3d" stroke-opacity="0.55"/>
+    <text x="1042" y="266" fill="#e8c99b" text-anchor="middle" letter-spacing="0.5">SKYRIMNET ADDON</text>
+  </g>
+</svg>
