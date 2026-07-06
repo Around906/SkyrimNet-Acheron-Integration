@@ -90,7 +90,7 @@ actually narrate and let characters react to. A few concrete scenarios:
 
 ## Recommended companion
 
-**SkyrimNet Baka Integration** *(Nexus link TBD)* — the addon
+[SkyrimNet Baka Integration](https://github.com/Around906/SkyrimNet-Baka-Integration-NSFW-Interactions) — the addon
 that actually plays paired struggle/escalation/sex-scene content on a downed victim. Install both
 for the full loop: Acheron holds and narrates the defeat, Baka supplies what the aggressor can
 actually *do* about it (grope/choke/struggle, escalate to a scene, capture, etc.), and creature
@@ -137,4 +137,4 @@ they belong to their respective mods.
 
 ## Links
 
-- Nexus: **[add link]**
+- GitHub: [SkyrimNet-Acheron-Integration](https://github.com/Around906/SkyrimNet-Acheron-Integration)
