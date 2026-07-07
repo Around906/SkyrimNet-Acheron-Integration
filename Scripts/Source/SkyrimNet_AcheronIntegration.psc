@@ -26,6 +26,13 @@ Float Property fProximityCheckSeconds = 10.0  Auto  ; how often we check "is any
 Float Property fCueIntervalSeconds  = 30.0   Auto  ; narrative "still downed" reminder cadence
 Float Property fConfirmSeconds      = 10.0   Auto  ; after an empty proximity check, re-check this much later, then free
 Float Property fNearbyRadius        = 700.0  Auto  ; "near" = an actual threat/witness in the room (~10m), NOT distant townsfolk
+; A vanilla bleedout (essential follower hit 0 HP, no Baka/Acheron involvement) is only ever noticed by
+; _ScanForUntrackedBleedout, called from this same OnUpdate -- confirmed gap from testing: OnUpdate's own
+; idle cadence (below) was 15s, so a fresh bleedout with nobody else already being managed could sit
+; undetected (no creature hand-off, no down-cue) for up to that long. The scan itself is one cheap
+; single-cell sweep, so run it on its own short, fixed cadence instead of piggybacking on the "someone's
+; already held" fast/slow toggle.
+Float Property fBleedoutScanSeconds = 3.0 Auto
 Bool Property bCreatureHandoff = True Auto  ; give Baka's creature-escalation pipeline one shot at a lone downed actor before freeing them (see _TickActor); Baka's own bCreatureEscalation/bCreatureOnPlayer still gate whether anything actually happens
 ; Rolled EVERY confirm cycle (not one-shot) once nobody able is around — controls how often a nearby
 ; creature even bothers trying, independent of Baka's own success-roll for the encounter itself. Can
@@ -72,6 +79,7 @@ Function _Register()
     ; than trying to register/unregister exactly at every down/recover call site across two mods.
     ; OnKeyUp checks live downed state itself, so listening while not downed is a harmless no-op.
     RegisterForKey(iGetUpKey)
+    _RegisterHunterPrideOptions()
     ; RegisterForSingleUpdate only ever got its FIRST kick from OnInit(), which fires exactly once
     ; per quest instance, ever — never again after a script update. On any save where this quest was
     ; first initialized before the hold-poll loop existed (or under any older version of this script),
@@ -83,6 +91,68 @@ Function _Register()
     RegisterForSingleUpdate(1.0)
     _Trace("registered rescue hook + decorator + down/release listeners + hold-poll")
 EndFunction
+
+; ===================== AcheronNG "Hunter's Pride" native option menu =====================
+; AcheronNG has its own on-screen option menu shown when the player activates (vanilla E) a defeated
+; actor -- other mods (e.g. OSimpleAssault) register into it via Acheron.AddOption/
+; RegisterForHunterPrideSelect rather than building a separate UI. We had a completely separate
+; PrismaUI-based path (the lesser power) and never plugged into this native one at all, so pressing E
+; on a downed actor never showed any of our actions. This registers the same downed-victim actions
+; Baka's own PrismaUI menu offers, so they show up on plain E/activate too.
+; Registered here (not in Baka) because Acheron Integration already has a real, intentional hard
+; dependency on Acheron.psc (Baka deliberately doesn't, to stay standalone) -- if Baka isn't installed,
+; nothing would be listening for the dispatch below, so skip registering dead options entirely.
+Function _RegisterHunterPrideOptions()
+    If StorageUtil.GetIntValue(_player, "SNBaka.Present", 0) != 1
+        Return
+    EndIf
+    If !Acheron.HasOption("snbaka_hp_escalate")
+        Acheron.AddOption("snbaka_hp_escalate",    "Escalate",   "Interface\\Acheron\\SNBaka\\action_icon.swf")
+    EndIf
+    If !Acheron.HasOption("snbaka_hp_investigate")
+        Acheron.AddOption("snbaka_hp_investigate", "Investigate", "Interface\\Acheron\\SNBaka\\action_icon.swf")
+    EndIf
+    If !Acheron.HasOption("snbaka_hp_inspect")
+        Acheron.AddOption("snbaka_hp_inspect",     "Inspect",    "Interface\\Acheron\\SNBaka\\action_icon.swf")
+    EndIf
+    If !Acheron.HasOption("snbaka_hp_standback")
+        Acheron.AddOption("snbaka_hp_standback",   "Stand Back", "Interface\\Acheron\\SNBaka\\action_icon.swf")
+    EndIf
+    If !Acheron.HasOption("snbaka_hp_helpup")
+        Acheron.AddOption("snbaka_hp_helpup",      "Help Up",    "Interface\\Acheron\\SNBaka\\action_icon.swf")
+    EndIf
+    Acheron.RegisterForHunterPrideSelect(Self)
+EndFunction
+
+; Fires when the player picks ANY registered Hunter's Pride option on ANY defeated actor -- not just
+; ours, so the ID check below is required (ignore anything that isn't one of our five). We don't call
+; Baka's action functions directly (no hard script reference, by design); instead we hand off through
+; the same "stash the actor, fire a mod event" pattern used everywhere else in this mod pair. Investigate
+; and Inspect require a female target and Escalate/HelpUp have their own eligibility checks -- those are
+; enforced inside Baka's own Execute functions exactly as they already are for the PrismaUI menu, not
+; duplicated here.
+Event OnHunterPrideSelect(int aiOptionID, Actor akTarget)
+    If !akTarget
+        Return
+    EndIf
+    String choice = ""
+    If aiOptionID == Acheron.GetOptionID("snbaka_hp_escalate")
+        choice = "escalate"
+    ElseIf aiOptionID == Acheron.GetOptionID("snbaka_hp_investigate")
+        choice = "investigate"
+    ElseIf aiOptionID == Acheron.GetOptionID("snbaka_hp_inspect")
+        choice = "inspect"
+    ElseIf aiOptionID == Acheron.GetOptionID("snbaka_hp_standback")
+        choice = "standback"
+    ElseIf aiOptionID == Acheron.GetOptionID("snbaka_hp_helpup")
+        choice = "helpup"
+    Else
+        Return   ; some other mod's option, not ours
+    EndIf
+    StorageUtil.SetFormValue(_player, "SNAcheron.HunterPrideTarget", akTarget)
+    SendModEvent("SNAcheron_HunterPrideChoice", choice)
+    _Trace("Hunter's Pride: " + choice + " selected on " + akTarget)
+EndEvent
 
 ; Called externally (Downed_SkyrimNet on every combat defeat, the MCM on every open) to self-heal two
 ; distinct failure modes seen in testing: (1) this quest's "Start Game Enabled" never actually fired, so
@@ -151,8 +221,21 @@ EndEvent
 
 ; Defeat an actor via Acheron and take ownership of the downed state (hold + first cue).
 Function _DownActor(Actor a)
+    ; Redowning someone ALREADY held (see OnActorRescued's two premature-rescue paths, which call this
+    ; every time Acheron's OWN clock retries and finds a threat still nearby) used to replay the FULL
+    ; cue every single time -- re-queuing into Baka's creature-pounce check, re-firing the SkyrimNet
+    ; "acheron_downed" narration, re-tracking the aggressor -- even though the victim never actually
+    ; got up in between. Confirmed in testing as a player repeatedly "going down" over and over while
+    ; a creature loitered nearby. Only replay the full cue on a genuinely FRESH down; a re-assert just
+    ; keeps Acheron's own state/timer refreshed (still needed, or its clock tries to rescue again almost
+    ; immediately) without repeating everything downstream of it.
+    Bool alreadyHeld = StorageUtil.GetIntValue(a, "SNAcheron.Held", 0) == 1
     Acheron.DefeatActor(a)
     StorageUtil.SetIntValue(a, "SNAcheron.Held", 1)
+    If alreadyHeld
+        _Trace("re-asserted hold on " + a + " (already down -- skipping the down cue replay)")
+        Return
+    EndIf
     _CueDowned(a)   ; fires the full "you can Escalate / help up / struggle" cue AND starts the check clock
     _Trace("downed on request: " + a)
 EndFunction
@@ -218,11 +301,12 @@ Event OnKeyUp(Int KeyCode, Float HoldTime)
         _Trace("get-up key: not currently downed by any known means — ignoring")
         Return
     EndIf
-    ; Deliberately NOT gated on SNBaka.Locked here (unlike the mid-QTE interruption check below):
-    ; the player should always have this out while downed, regardless of what the aggressor/LLM is
-    ; doing narratively (negotiating, deciding, mid-ground-window) -- it's the player's own escape
-    ; valve, not something a slow-to-resolve scene should be able to withhold. Confirmed intentional
-    ; per explicit request: works "at any time" while downed.
+    ; Deliberately NOT gated on SNBaka.Locked, and deliberately NOT gated on _NearbyThreat either
+    ; (unlike Acheron's own passive auto-release, which DOES redown if someone able is still around --
+    ; see OnActorRescued): this key is the player's own wildcard escape valve, a skill check they can
+    ; always attempt regardless of narrative state or who's nearby. Winning the QTE means getting up,
+    ; full stop -- explicit spec: it's the one deliberate way past "nobody recovers with a threat
+    ; around", not something a slow-to-resolve scene OR a lingering threat should be able to withhold.
     _Trace("get-up key: all checks passed — starting QTE")
     _RunGetUpQTE()
 EndEvent
@@ -328,6 +412,17 @@ Event OnActorRescued(Actor akVictim)
         _DownActor(akVictim)
         Return
     EndIf
+    ; Confirmed real gap from testing: a follower adopted via _ScanForUntrackedBleedout (never flagged
+    ; SNBaka.Captive -- that's only set by Baka's own escalation/capture flow) got rescued by Acheron's
+    ; own native clock while a live creature stood right next to her. Our own witness check (_NearbyThreat,
+    ; the same one _TickActor's proximity-recovery uses) never got a say, because this native rescue fires
+    ; on Acheron's own schedule and doesn't ask us first. Apply the same rule here so it doesn't matter
+    ; which of the two clocks (ours or Acheron's own) fires first.
+    If _NearbyThreat(akVictim, fNearbyRadius)
+        _Trace("rescue for " + akVictim + " was premature (someone able still nearby) -- redowning")
+        _DownActor(akVictim)
+        Return
+    EndIf
     StorageUtil.SetIntValue(akVictim, "SNAcheron.Held", 0)
     _Trace("released " + akVictim)
 EndEvent
@@ -356,30 +451,15 @@ Event OnUpdate()
             EndIf
             i += 1
         EndWhile
-        ; Actors adopted via _ScanForUntrackedBleedout (e.g. a follower downed by plain vanilla combat,
-        ; never one of Acheron's own consequence picks) never show up in Acheron.GetDefeated() — Acheron
-        ; never "defeated" them, they just bled out on their own. Track and tick them separately here,
-        ; pruning anyone already recovered or gone so this list can't grow forever.
-        Int j = 0
-        Int adoptedCount = StorageUtil.FormListCount(_player, "SNAcheron.AdoptedHeld")
-        While j < adoptedCount
-            Actor b = StorageUtil.FormListGet(_player, "SNAcheron.AdoptedHeld", j) as Actor
-            If b && !b.IsDead() && StorageUtil.GetIntValue(b, "SNAcheron.Held", 0) == 1
-                anyHeld = True
-                _TickActor(b, now)
-                j += 1
-            Else
-                StorageUtil.FormListRemoveAt(_player, "SNAcheron.AdoptedHeld", j)
-                adoptedCount -= 1
-            EndIf
-        EndWhile
     EndIf
 
-    ; Fast cadence while managing someone; slow idle poll otherwise.
+    ; Fast cadence while managing someone; otherwise still poll at fBleedoutScanSeconds so a fresh
+    ; vanilla bleedout (nobody else currently tracked) gets picked up by _ScanForUntrackedBleedout
+    ; promptly instead of sitting unnoticed for up to the old 15s idle interval.
     If anyHeld
         RegisterForSingleUpdate(5.0)
     Else
-        RegisterForSingleUpdate(15.0)
+        RegisterForSingleUpdate(fBleedoutScanSeconds)
     EndIf
 EndEvent
 
@@ -389,7 +469,13 @@ EndEvent
 ; _IsDownedAny already treat IsBleedingOut() as downed, but nothing was actually watching for a FRESH
 ; one to kick the down-cue/creature-pounce pipeline off in the first place — it only ever fired
 ; reactively from our own two entry points. Sweep the player's cell each tick for anyone bleeding out
-; that neither mod already knows about, and adopt them into the same pipeline _CueDowned already drives.
+; that neither mod already knows about, and hand them to Acheron itself (DefeatActor) instead of tracking
+; them in a separate parallel list -- used to just set SNAcheron.Held directly and keep a standalone
+; "AdoptedHeld" formlist, which meant a second, easy-to-miss code path (this whole class of actor was
+; invisible to Acheron.GetDefeated(), which is exactly how one slipped past the OnActorRescued witness
+; check before that fix). Folding them into real Acheron-defeated state means the SAME tick/rescue/
+; witness-check logic that already covers everyone else covers them too, automatically, nothing extra
+; to maintain.
 Function _ScanForUntrackedBleedout()
     If !_player
         Return
@@ -406,9 +492,9 @@ Function _ScanForUntrackedBleedout()
                 && StorageUtil.GetIntValue(a, "SNAcheron.Held",  0) != 1 \
                 && StorageUtil.GetIntValue(a, "SNBaka.OnGround", 0) != 1 \
                 && StorageUtil.GetIntValue(a, "SNBaka.Locked",   0) != 1
-            _Trace(a + " found bleeding out, untracked by either mod (e.g. a follower downed in plain combat) — adopting into the down-state pipeline")
+            _Trace(a + " found bleeding out, untracked by either mod (e.g. a follower downed in plain combat) — adopting into Acheron")
+            Acheron.DefeatActor(a)
             StorageUtil.SetIntValue(a, "SNAcheron.Held", 1)
-            StorageUtil.FormListAdd(_player, "SNAcheron.AdoptedHeld", a, false)   ; false = no duplicates
             _CueDowned(a)
         EndIf
         i += 1
@@ -605,16 +691,45 @@ EndFunction
 
 ; The tracked reference for whoever/whatever downed this actor (SNBaka.GroundWindowAggressor — shared
 ; with Baka, set at down-time by Downed_SkyrimNet/_CueDowned/Baka's own ground window, cleared on
-; recovery), if it's still alive, not downed itself, and within radius — else None.
-; Pure Yamete Redux style: GetDistance() against the ONE known reference, no scanning for unknowns.
-; A creature counts exactly the same as a humanoid here (see _TickActor) — no type exclusion.
+; recovery), if it's still alive, not downed itself, and within radius — else fall back to a real scan.
+; Deliberately NOT hostility-gated: this answers "is anyone able around to notice", not "is anyone
+; attacking". A non-aggressive farmer standing right there is still a witness — recovering as though
+; the subject were alone would be wrong. A creature counts exactly the same as a humanoid (see
+; _TickActor) — no type exclusion. Only dead or already-downed actors don't count.
 Actor Function _NearbyThreat(Actor akSubject, Float radius)
     Actor threat = StorageUtil.GetFormValue(akSubject, "SNBaka.GroundWindowAggressor") as Actor
-    If !threat || threat == akSubject || threat.IsDead() || _IsDownedElsewhere(threat)
-        Return None
-    EndIf
-    If akSubject.GetDistance(threat) < radius
+    If threat && threat != akSubject && !threat.IsDead() && !_IsDownedElsewhere(threat) && akSubject.GetDistance(threat) < radius
         Return threat
+    EndIf
+    ; Tracked reference missing/stale/out of range is NOT proof nobody's around -- confirmed bug from
+    ; testing: the player got auto-recovered mid-fight, standing right next to a live bandit, because
+    ; the aggressor never got tracked correctly (or had drifted off, or died and someone else took over
+    ; the fight). Fall back to the same cell-scan technique _ScanForUntrackedBleedout already uses
+    ; instead of trusting a single reference to mean "safe".
+    Return _ScanNearbyThreat(akSubject, radius)
+EndFunction
+
+Actor Function _ScanNearbyThreat(Actor akSubject, Float radius) Global
+    Cell c = akSubject.GetParentCell()
+    If c
+        Int n = c.GetNumRefs(62)   ; 62 = kCharacter
+        Int i = 0
+        While i < n
+            Actor a = c.GetNthRef(i, 62) as Actor
+            If a && a != akSubject && !a.IsDead() && !_IsDownedElsewhere(a) && akSubject.GetDistance(a) < radius
+                Return a   ; able and present is enough -- hostility isn't the question here
+            EndIf
+            i += 1
+        EndWhile
+    EndIf
+    ; Confirmed real gap from testing: a downed actor got auto-recovered with 3 falmers actually standing
+    ; nearby -- same-cell-only sweep is blind to anyone in an adjacent linked cell, and falmer dens (like
+    ; most interior dungeon complexes) are almost always split across multiple cells. Baka's own
+    ; _TryCreatureEscalateOnDowned already solves this exact blind spot with the same native query; mirror
+    ; it here instead of trusting the same-cell sweep alone to mean "nobody's around".
+    Actor crossCell = Game.FindClosestActorFromRef(akSubject, radius)
+    If crossCell && crossCell != akSubject && !crossCell.IsDead() && !_IsDownedElsewhere(crossCell)
+        Return crossCell
     EndIf
     Return None
 EndFunction
@@ -668,6 +783,18 @@ Function _CueDowned(Actor a)
             atk = freshAtk
             StorageUtil.SetFormValue(a, "SNBaka.GroundWindowAggressor", atk)
         EndIf
+    EndIf
+    ; Vanilla Activate (E) refuses to prompt on any actor still flagged IsInCombat() —
+    ; an actor downed BY combat is still flagged that way the instant they hit the ground,
+    ; which silently blocks the Hunter's Pride perk fragment from ever firing. Must run
+    ; after the GetCombatTarget() capture above (StopCombat clears it, so aggressor tracking
+    ; would lose the reference if this ran first).
+    If a.IsInCombat()
+        _Trace(a + " is IsInCombat()=True at down-time, calling StopCombat()")
+        a.StopCombat()
+        _Trace(a + " after StopCombat(): IsInCombat()=" + a.IsInCombat())
+    Else
+        _Trace(a + " already IsInCombat()=False at down-time, no StopCombat needed")
     EndIf
     _ForceEssentialForDown(a, True)
     ; Give a nearby beast (Baka's creature-pounce logic — creatures have no LLM brain to pick actions
