@@ -1,5 +1,41 @@
 # Changelog
 
+## v1.1.0
+
+**Strict sanctioned recovery.** Nobody recovers "because nobody's around" anymore — the proximity
+auto-release is gone entirely. The only ways up: being helped, the player's get-up key QTE, winning
+any struggle QTE, and (NPCs only) a new MCM **Auto Get-Up Timer** (default 600 s) that caps an
+abandoned down and resets whenever anyone interacts with the victim.
+
+**Get-up key hardening.** Hold-to-charge bar (via Baka Integration's plugin + PrismaUI when
+present), a real win/lose QTE, and a mid-interaction guard: the key no longer fires while a struggle
+or scene owns the player — that interaction's own QTE is the escape route there.
+
+**The park design.** A victim who loses a struggle rides Acheron's defeat state seamlessly through
+scene prep and the scene itself (OSimpleDefeat-style) — no more unprotected handoff windows where
+attackers could re-aggro someone mid-transition. The consequence script now recognizes a deliberate
+park (Held + Locked) and steps aside without rescuing it out from under the interaction.
+
+**Combat actually leaves the downed alone.** Attackers holding a stale combat lock on a body they
+already downed get it cleared on every down/re-assert (loaded-area sweep via Papyrus Extender, now
+a hard requirement). Balanced native calls: `DefeatActor` only fires when Acheron doesn't already
+track the actor — closes a potential native control-lock leak and stops the collapse animation
+replaying on re-asserts.
+
+**Player recovery leaves you actually functional.** Recovery runs a full control sanitizer
+(controls, AI-driven flag, restraints, lingering pacify) and additionally routes the player through
+Baka's recovery when present, so control locks owned by the other script get released too. The
+"Acheron insists" rule ends the down/up/down loop: after Acheron's own clock rescues the player a
+second time in one cycle, the recovery is accepted instead of fought.
+
+**Performance pass.** Deleted the permanent background bleedout cell sweep (empirically never
+caught anything — every down was already claimed by Acheron + the adoption net), deleted dead
+threat-scan helpers, slowed the idle heartbeat to 15 s, and gated all traces behind a new MCM
+**Enable Debug Logging** toggle. Idle cost while nobody is down is now effectively zero.
+
+**MCM.** Added: Auto Get-Up Timer, Enable Debug Logging. Removed: the now-meaningless Nearby Radius
+and recovery-confirm settings.
+
 ## v1.0.0
 
 First tagged release.

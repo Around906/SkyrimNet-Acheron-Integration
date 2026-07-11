@@ -5,10 +5,18 @@ Scriptname SkyrimNet_AcheronIntegration extends Quest
 ; We are a proper Acheron PLUGIN: the consequence worker quest (Downed_SkyrimNet), selected by Acheron
 ; via SKSE/Acheron/Consequences/*.yaml (Teleport:false), marks a defeated victim "held" and fires the
 ; first cue. THIS persistent quest then owns the ongoing hold: it polls Acheron.GetDefeated() and, for
-; each HELD actor (NPC or player; never creatures), keeps them down while any non-downed actor is near
-; them (checked every fProximityCheckSeconds, confirmed empty after fConfirmSeconds), and separately
-; repeats "X is downed" every fCueIntervalSeconds. Recovery also happens the instant something rescues
-; them (help-up), or the instant a Baka action resolves the encounter (Release, or winning a QTE).
+; each HELD actor (NPC or player; never creatures), keeps them down until the get-up key, HelpUp,
+; Release, winning a struggle, or a hard auto-get-up timer (fAutoGetUpSeconds) frees them -- NOT
+; proximity (explicit design change: standing up "because nobody's near" felt arbitrary and fought
+; those other systems, so it was removed). A separate, narrower proximity check
+; (fProximityCheckSeconds) still runs purely to give Baka's creature-escalation pipeline a shot at a
+; nearby creature; it never grants or blocks recovery. Also repeats "X is downed" every
+; fCueIntervalSeconds. Recovery also happens the instant something rescues them (help-up), or the
+; instant a Baka action resolves the encounter (Release, or winning a QTE). An earlier version of this
+; file tried to revive out of Acheron immediately on detection and hand off to a Baka-local hold instead
+; of ever letting Acheron keep tracking the defeat -- reverted: it broke follower downing and added more
+; failure modes (a control-disable/enable pair split across event handlers) than it removed. Acheron's
+; own DefeatActor() collapse replaying on a premature-rescue redown is the accepted tradeoff now.
 ;
 ; Because we ride Acheron's own consequence selection (priority/weight) we COEXIST with YameteKudasai and
 ; any other Acheron mod — no global DisableConsequence, no teleport of our own. Acheron's Teleport:false
@@ -17,28 +25,29 @@ Scriptname SkyrimNet_AcheronIntegration extends Quest
 
 ; ── MCM-tunable (stored in StorageUtil by the MCM; read each tick) ──
 Bool  Property bEnabled             = True   Auto
-; Recovery model: proximity is checked on its OWN fast cadence (fProximityCheckSeconds), independent of
-; the narrative "still downed" reminder (fCueIntervalSeconds) — they used to share one timer, which meant
-; recovery could only even START checking once every 30s. If nobody is near at a proximity check, we
-; re-check fConfirmSeconds later; if STILL nobody, the actor gets up and is freed. Anyone showing up
-; cancels the pending recovery. The reminder cue is purely narrative and never gates recovery.
-Float Property fProximityCheckSeconds = 10.0  Auto  ; how often we check "is anyone near" for recovery
+Float Property fProximityCheckSeconds = 10.0  Auto  ; how often we check for a nearby creature (engagement roll only, not recovery)
 Float Property fCueIntervalSeconds  = 30.0   Auto  ; narrative "still downed" reminder cadence
-Float Property fConfirmSeconds      = 10.0   Auto  ; after an empty proximity check, re-check this much later, then free
+; Hard ceiling on how long an abandoned, unattended down lasts -- the ONLY way a victim recovers on
+; their own now besides the get-up key, HelpUp, or winning a struggle. Set on every fresh down and
+; reset to the full duration whenever a paired animation involving them ends, or they lose a struggle/
+; get-up-key QTE -- being actively engaged with (win or lose) means the clock isn't why they're still
+; down, so it doesn't get to expire under them mid-scene. Default 600s (10 min).
+Float Property fAutoGetUpSeconds    = 600.0  Auto
 Float Property fNearbyRadius        = 700.0  Auto  ; "near" = an actual threat/witness in the room (~10m), NOT distant townsfolk
-; A vanilla bleedout (essential follower hit 0 HP, no Baka/Acheron involvement) is only ever noticed by
-; _ScanForUntrackedBleedout, called from this same OnUpdate -- confirmed gap from testing: OnUpdate's own
-; idle cadence (below) was 15s, so a fresh bleedout with nobody else already being managed could sit
-; undetected (no creature hand-off, no down-cue) for up to that long. The scan itself is one cheap
-; single-cell sweep, so run it on its own short, fixed cadence instead of piggybacking on the "someone's
-; already held" fast/slow toggle.
-Float Property fBleedoutScanSeconds = 3.0 Auto
 Bool Property bCreatureHandoff = True Auto  ; give Baka's creature-escalation pipeline one shot at a lone downed actor before freeing them (see _TickActor); Baka's own bCreatureEscalation/bCreatureOnPlayer still gate whether anything actually happens
 ; Rolled EVERY confirm cycle (not one-shot) once nobody able is around — controls how often a nearby
 ; creature even bothers trying, independent of Baka's own success-roll for the encounter itself. Can
 ; repeat indefinitely as long as the creature keeps re-engaging after each scene ends; at 100% this is a
 ; genuine infinite loop by design, not a bug — see _TickActor.
 Float Property fCreatureEngageChance = 50.0 Auto
+; A creature struggle starting WHILE an actor is still in the middle of the down-transition (the
+; bleedout/collapse animation hasn't settled yet) can break the animation state and leave them stuck
+; perpetually "downing" -- confirmed real bug from testing, chained off the get-up-race above: a struggle
+; that grabbed the player mid-recovery-animation cascaded into a broken QTE (MakeGame stopped returning
+; a real UI for the rest of the session) and a stuck bleeding loop. Nobody gets engaged (on-hit roll,
+; downed-victim scan, OR this periodic re-engagement roll) until this many seconds after SNAcheron.FreshDownRT
+; (stamped at the moment of a genuinely fresh down -- see _CueDowned and Downed_SkyrimNet.RunConsequence).
+Float Property fFreshDownGraceDuration = 3.0 Auto
 ; Player self-recovery: hold the configured key for 3s while downed (by ANY means — Acheron hold OR
 ; Baka's own local ground window) to attempt a struggle QTE and stand up on your own, independent of
 ; any NPC/LLM ever calling HelpUp/Release. Player-only — NPCs have no keyboard to hold.
@@ -50,6 +59,8 @@ Keyword _kwNPC     ; ActorTypeNPC — humanoid filter, used by _IsCreature
 Bool    _bGetUpQTERunning
 Bool    _bGetUpQTEComplete
 Bool    _bGetUpQTEWon
+Bool    _bGetUpKeyHeld   ; drives _RunGetUpChargeHud's poll loop -- see OnKeyDown/OnKeyUp
+Bool    _bDebugLog = True    ; mirrors SNAcheron.DebugLog (MCM) -- gates _Trace
 
 ; ===================== registration + self-heal =====================
 
@@ -69,6 +80,9 @@ Function _Register()
         _kwNPC = Game.GetFormFromFile(0x00013794, "Skyrim.esm") as Keyword   ; ActorTypeNPC
     EndIf
     Acheron.RegisterForActorRescued(Self)   ; so help-up / external rescue clears our hold immediately
+    ; Ground truth for WHICH actor Downed_SkyrimNet.RunConsequence() is actually about -- see
+    ; OnActorDefeated below and _ResolveVictim's use of the stash it leaves.
+    Acheron.RegisterForActorDefeated(Self)
     SkyrimNetApi.RegisterDecorator("acheron_state", "SkyrimNet_AcheronIntegration", "GetAcheronState")
     ; Advertise to Baka (and anything else) that the integration is alive, and listen for down requests —
     ; other mods hand us a victim and WE do the defeat + hold, so downing is centralised here.
@@ -179,14 +193,18 @@ Event OnReleaseRequest(String eventName, String strArg, Float numArg, Form sende
     While i < cnt
         Actor a = StorageUtil.FormListGet(_player, "SNBaka.AcheronReleaseQueue", i) as Actor
         If a
+            ; Held cleared FIRST, before RescueActor fires OnActorRescued -- same sanctioning rule as
+            ; _Recover. (Restored revert-casualty: this handler's whole job is ending the Held state
+            ; Baka's _OnVictimWon can't reach -- it only clears Baka-side flags -- and the line was lost
+            ; during the reverted local-down experiment.)
             StorageUtil.SetIntValue(a, "SNAcheron.Held", 0)
             If Acheron.IsDefeated(a)
                 Acheron.RescueActor(a, true)
+                ; OSimpleDefeat (a sibling mod doing the same Acheron+OStim flow) always pairs RescueActor
+                ; with an explicit ReleaseActor call — RescueActor is documented as queued/async,
+                ; ReleaseActor removes pacify immediately.
+                Acheron.ReleaseActor(a)
             EndIf
-            ; OSimpleDefeat (a sibling mod doing the same Acheron+OStim flow) always pairs RescueActor
-            ; with an explicit ReleaseActor call — RescueActor is documented as queued/async, ReleaseActor
-            ; removes pacify immediately.
-            Acheron.ReleaseActor(a)
             ; Same fix as _Recover(): force the actual stand-up, don't rely on RescueActor alone to end
             ; the visual pose and resume AI.
             Debug.SendAnimationEvent(a, "IdleForceDefaultState")
@@ -219,19 +237,56 @@ Event OnDownRequest(String eventName, String strArg, Float numArg, Form sender)
     RegisterForSingleUpdate(1.0)   ; kick the hold-poll so management starts promptly
 EndEvent
 
-; Defeat an actor via Acheron and take ownership of the downed state (hold + first cue).
+; Defeat an actor via Acheron and take ownership of the downed state (hold + first cue). Also the
+; premature-rescue redown: OnActorRescued calls this every time Acheron's OWN clock retries and finds a
+; threat still nearby.
 Function _DownActor(Actor a)
-    ; Redowning someone ALREADY held (see OnActorRescued's two premature-rescue paths, which call this
-    ; every time Acheron's OWN clock retries and finds a threat still nearby) used to replay the FULL
-    ; cue every single time -- re-queuing into Baka's creature-pounce check, re-firing the SkyrimNet
-    ; "acheron_downed" narration, re-tracking the aggressor -- even though the victim never actually
-    ; got up in between. Confirmed in testing as a player repeatedly "going down" over and over while
-    ; a creature loitered nearby. Only replay the full cue on a genuinely FRESH down; a re-assert just
-    ; keeps Acheron's own state/timer refreshed (still needed, or its clock tries to rescue again almost
-    ; immediately) without repeating everything downstream of it.
+    ; Redowning someone ALREADY held used to replay the FULL cue every single time -- re-queuing into
+    ; Baka's creature-pounce check, re-firing the SkyrimNet "acheron_downed" narration, re-tracking the
+    ; aggressor -- even though the victim never actually got up in between. Confirmed in testing as a
+    ; player repeatedly "going down" over and over while a creature loitered nearby. Only replay the
+    ; full cue on a genuinely FRESH down; a re-assert just keeps Acheron's own state/timer refreshed
+    ; (still needed, or its clock tries to rescue again almost immediately) without repeating everything
+    ; downstream of it.
     Bool alreadyHeld = StorageUtil.GetIntValue(a, "SNAcheron.Held", 0) == 1
-    Acheron.DefeatActor(a)
+    ; Only call DefeatActor when Acheron does NOT already track them as defeated. Re-asserting the
+    ; native defeat on an already-defeated actor was our default (every premature-rescue redown, every
+    ; park re-assert — 2-4 per cycle in the logs) while recovery only ever calls RescueActor ONCE. If
+    ; Acheron's native player lockdown counts defeats, that imbalance leaves lock debt no recovery can
+    ; pay off — the best match for "pressed the get-up key, stood, but still can't attack or interact"
+    ; surviving every Papyrus-side sanitizer. Skipping the redundant call also stops the collapse
+    ; animation replaying on re-asserts. Held/deadline bookkeeping below still refreshes either way;
+    ; if Acheron's own clock DID rescue them (IsDefeated false), this is a genuine re-down and runs.
+    If !Acheron.IsDefeated(a)
+        Acheron.DefeatActor(a)
+        _Trace("_DownActor: DefeatActor called on " + a + " (was not tracked as defeated)")
+    Else
+        _Trace("_DownActor: " + a + " already defeated in Acheron -- refreshing bookkeeping only, no native re-assert")
+    EndIf
     StorageUtil.SetIntValue(a, "SNAcheron.Held", 1)
+    ; Acheron's defeat immunity blocks the damage, but attackers with an ALREADY-locked combat target
+    ; keep swinging at the body (confirmed live: giants wailing on a downed player, every hit whiffing).
+    ; Its pacify only blocks NEW acquisition — clear the stale locks ourselves on every down/re-assert.
+    ; Only actors currently targeting THIS victim are touched; anyone fighting someone else keeps their
+    ; fight, and the player's own combat state is never poked.
+    Actor[] loadedAtk = PO3_SKSEFunctions.GetActorsByProcessingLevel(0)
+    Int ai = 0
+    While ai < loadedAtk.Length
+        Actor atk = loadedAtk[ai]
+        If atk && atk != a && atk != _player && !atk.IsDead() && atk.GetCombatTarget() == a
+            atk.StopCombat()
+            atk.EvaluatePackage()
+            _Trace("cleared stale combat lock: " + atk + " was still targeting downed " + a)
+        EndIf
+        ai += 1
+    EndWhile
+    ; Reset the NPC auto-get-up ceiling on EVERY down/redown through here, including re-asserts --
+    ; explicit spec: any interaction (a scene ending re-downs through this path, a premature-rescue
+    ; catch, a struggle loss) restarts the clock at the full duration. The re-assert branch used to
+    ; return before any reset, so a victim re-downed after a long scene could have their timer expire
+    ; almost immediately afterward. (_CueDowned resets it too on the fresh branch; double-set is
+    ; harmless and keeps both paths self-sufficient.)
+    StorageUtil.SetFloatValue(a, "SNBaka.AutoGetUpDeadlineRT", Utility.GetCurrentRealTime() + fAutoGetUpSeconds)
     If alreadyHeld
         _Trace("re-asserted hold on " + a + " (already down -- skipping the down cue replay)")
         Return
@@ -254,11 +309,12 @@ Function _LoadSettings()
     bEnabled             = StorageUtil.GetIntValue(_player,   "SNAcheron.Enabled",      1) == 1
     fCueIntervalSeconds  = StorageUtil.GetFloatValue(_player, "SNAcheron.CueInterval",  30.0)
     fProximityCheckSeconds = StorageUtil.GetFloatValue(_player, "SNAcheron.ProxInterval", 10.0)
-    fConfirmSeconds      = StorageUtil.GetFloatValue(_player, "SNAcheron.Confirm",      10.0)
+    fAutoGetUpSeconds    = StorageUtil.GetFloatValue(_player, "SNAcheron.AutoGetUpSeconds", 600.0)
     fNearbyRadius        = StorageUtil.GetFloatValue(_player, "SNAcheron.Radius",       700.0)
     bCreatureHandoff     = StorageUtil.GetIntValue(_player, "SNAcheron.CreatureHandoff", 1) == 1
     fCreatureEngageChance = StorageUtil.GetFloatValue(_player, "SNAcheron.CreatureEngageChance", 50.0)
     fGetUpDifficulty     = StorageUtil.GetFloatValue(_player, "SNAcheron.GetUpDifficulty", 70.0)
+    _bDebugLog           = StorageUtil.GetIntValue(_player, "SNAcheron.DebugLog", 1) == 1
     Int newKey = StorageUtil.GetIntValue(_player, "SNAcheron.GetUpKey", 51)
     If newKey != iGetUpKey
         UnregisterForKey(iGetUpKey)
@@ -282,6 +338,50 @@ Bool Function _PlayerIsDownedAny()
         || _player.IsBleedingOut()
 EndFunction
 
+; Fires the instant the key goes down. Only starts the charge-bar poll if the player is actually
+; downed right now -- an idle press of this key (not downed) should do nothing at all, same as it
+; always has; OnKeyUp's own downed-state check is still the real gate for the QTE itself, this just
+; adds visual feedback for the 3s you'd otherwise be holding blind.
+Event OnKeyDown(Int KeyCode)
+    If KeyCode != iGetUpKey
+        Return
+    EndIf
+    If _bGetUpQTERunning || Utility.IsInMenuMode() || !_PlayerIsDownedAny()
+        _Trace("get-up key DOWN: not starting charge HUD -- qteRunning=" + _bGetUpQTERunning + " inMenu=" + Utility.IsInMenuMode() + " downed=" + _PlayerIsDownedAny())
+        Return
+    EndIf
+    If StorageUtil.GetIntValue(_player, "SNBaka.Locked", 0) == 1
+        _Trace("get-up key DOWN: ignored -- player is Baka-locked mid-interaction (the struggle's own QTE is the escape route)")
+        Return
+    EndIf
+    _Trace("get-up key DOWN: starting charge HUD")
+    _bGetUpKeyHeld = True
+    _RunGetUpChargeHud()
+EndEvent
+
+; Blocking poll loop (same pattern _RunGetUpQTE already uses) that pushes charge progress to the
+; PrismaUI HUD bar every tick until release, a QTE actually starts, or the player stops being downed by
+; some other means mid-hold. _bGetUpKeyHeld is cleared by OnKeyUp the instant the key comes back up, so
+; this notices within one tick and hides the bar itself -- OnKeyUp doesn't need to touch the HUD at all.
+Function _RunGetUpChargeHud()
+    Float startRT = Utility.GetCurrentRealTime()
+    Int ticks = 0
+    While _bGetUpKeyHeld && !_bGetUpQTERunning && _PlayerIsDownedAny() && !Utility.IsInMenuMode()
+        Float heldFor = Utility.GetCurrentRealTime() - startRT
+        SNBakaUI.SetGetUpCharge(heldFor / 3.0)
+        ticks += 1
+        If heldFor >= 3.5
+            ; Safety cap -- holding well past the 3.0s threshold with no OnKeyUp yet (stuck key event,
+            ; alt-tab, whatever) shouldn't spin this forever.
+            _bGetUpKeyHeld = False
+        Else
+            Utility.Wait(0.05)
+        EndIf
+    EndWhile
+    SNBakaUI.SetGetUpCharge(-1.0)
+    _Trace("get-up key charge HUD ended after " + ticks + " ticks (held=" + _bGetUpKeyHeld + " qteRunning=" + _bGetUpQTERunning + " downed=" + _PlayerIsDownedAny() + " inMenu=" + Utility.IsInMenuMode() + ")")
+EndFunction
+
 ; Hold the configured key for 3s while downed to attempt a self-recovery struggle QTE. Registered
 ; unconditionally in _Register() (cheap, event-driven, no polling cost while not downed) — the actual
 ; "are you even downed" check happens here, at release time, using live state.
@@ -289,6 +389,7 @@ Event OnKeyUp(Int KeyCode, Float HoldTime)
     If KeyCode != iGetUpKey
         Return   ; not our key — silent, this fires for every key on the keyboard being registered would be spam, but we only register our own key so this branch should never actually hit
     EndIf
+    _bGetUpKeyHeld = False   ; stops _RunGetUpChargeHud's loop (and hides the HUD bar) on its next tick
     _Trace("get-up key released: holdTime=" + HoldTime + " (need >= 3.0) qteRunning=" + _bGetUpQTERunning + " inMenu=" + Utility.IsInMenuMode())
     If HoldTime < 3.0 || _bGetUpQTERunning || Utility.IsInMenuMode()
         Return
@@ -301,12 +402,16 @@ Event OnKeyUp(Int KeyCode, Float HoldTime)
         _Trace("get-up key: not currently downed by any known means — ignoring")
         Return
     EndIf
-    ; Deliberately NOT gated on SNBaka.Locked, and deliberately NOT gated on _NearbyThreat either
-    ; (unlike Acheron's own passive auto-release, which DOES redown if someone able is still around --
-    ; see OnActorRescued): this key is the player's own wildcard escape valve, a skill check they can
-    ; always attempt regardless of narrative state or who's nearby. Winning the QTE means getting up,
-    ; full stop -- explicit spec: it's the one deliberate way past "nobody recovers with a threat
-    ; around", not something a slow-to-resolve scene OR a lingering threat should be able to withhold.
+    ; SPEC CHANGE with the park design: the old "wildcard escape valve, deliberately not gated on
+    ; SNBaka.Locked" rule existed when Locked-while-downed could mean a stuck state. Now the player
+    ; stays Held/Locked straight THROUGH a healthy struggle/scene, so the key firing there
+    ; interrupted live animations (confirmed report). While Baka has the player Locked, the
+    ; interaction owns them — its own QTE is the escape route. Still NOT gated on _NearbyThreat:
+    ; outside interactions this remains the deliberate way past "nobody recovers with a threat around".
+    If StorageUtil.GetIntValue(_player, "SNBaka.Locked", 0) == 1
+        _Trace("get-up key: ignored -- player is Baka-locked mid-interaction (the struggle's own QTE is the escape route)")
+        Return
+    EndIf
     _Trace("get-up key: all checks passed — starting QTE")
     _RunGetUpQTE()
 EndEvent
@@ -351,14 +456,21 @@ Function _RunGetUpQTE()
         EndIf
     EndWhile
     UnregisterForModEvent("AEL_GameEnd")
-    _bGetUpQTERunning = False
+    ; _bGetUpQTERunning deliberately stays TRUE through the whole win/lose resolution below (animation +
+    ; recovery), not just the minigame itself -- confirmed real race from testing: clearing it here left
+    ; a ~1s window (the win branch's own stand-up animation wait) where _TickActor's periodic creature-
+    ; engagement roll could fire and grab the player straight back into a NEW forced struggle before
+    ; _Recover() had even run. From the player's perspective that reads as "won the QTE, got grappled
+    ; mid-animation." Cleared at every exit point below instead of once up front.
     If interrupted
+        _bGetUpQTERunning = False
         SPE_Interface.CloseCustomMenu()
         _RestoreDownPoseAnim()
         _Trace("get-up QTE interrupted by another interaction — dropped silently")
         Return
     EndIf
     If !_PlayerIsDownedAny()
+        _bGetUpQTERunning = False
         Return   ; recovered some other way (HelpUp/Release/timeout) while the QTE was running
     EndIf
     If _bGetUpQTEWon
@@ -377,23 +489,87 @@ Function _RunGetUpQTE()
         ; no-op if Baka isn't installed or wasn't the one holding them (nobody's listening either way).
         StorageUtil.FormListAdd(_player, "SNAcheron.ForceRecoverQueue", _player)
         SendModEvent("SNAcheron_RequestForceRecover")
+        ; Post-escape grace, same as Baka's struggle wins: a player who just fought their way up should
+        ; not be instantly re-attacked the frame they stand. Reads the StorageUtil mirror Baka's MCM
+        ; writes (shared key, no hard dependency; default matches Baka's own default). Deliberately
+        ; inside the QTE-running window so _TickActor keeps deferring until the grace ends too.
+        Float grace = StorageUtil.GetFloatValue(_player, "SNBaka.EscapeGraceDuration", 4.0)
+        If grace > 0.0
+            _player.SetGhost(True)
+            _Trace("get-up QTE won: player untouchable for " + grace + "s post-escape grace")
+            Utility.Wait(grace)
+            _player.SetGhost(False)
+            _Trace("get-up QTE post-escape grace ended")
+        EndIf
+        _bGetUpQTERunning = False
     Else
         _Trace("get-up QTE failed for player")
         _RestoreDownPoseAnim()
+        ; Trying and failing isn't "sitting abandoned" -- reset the hard auto-get-up ceiling back to the
+        ; full duration, same as any other lost struggle already does via _CleanupPair (this QTE has no
+        ; paired animation to route through that, so it needs its own reset here).
+        StorageUtil.SetFloatValue(_player, "SNBaka.AutoGetUpDeadlineRT", Utility.GetCurrentRealTime() + fAutoGetUpSeconds)
         SkyrimNetApi.RegisterEvent("acheron_getup_failed", \
             _player.GetDisplayName() + " strains against the pain and tries to stand, but collapses back down, still too weak to break free.", \
             _player, None)
+        _bGetUpQTERunning = False
     EndIf
 EndFunction
 
-; Undoes the temporary choke/struggle pose by re-asserting whatever down pose Baka had already picked
-; for this actor (no-op if none stored — e.g. a pure Acheron-native hold with no Baka pose at all).
+; Undoes the temporary struggle pose (_RunGetUpQTE plays Babo_SabrecatQTE_S01_A01 while the QTE runs)
+; by re-asserting whatever down pose Baka had already picked for this actor. Confirmed real bug from
+; testing: with NO stored pose -- the NORMAL case for a plain combat defeat, where no Baka QTE ever
+; ran -- this was a silent no-op, leaving the player permanently wedged in the struggle pose after a
+; failed get-up attempt. Force the graph back to default state instead, so Acheron's own native
+; bleedout/downed idle can re-assert itself.
 Function _RestoreDownPoseAnim()
     String downPose = StorageUtil.GetStringValue(_player, "SNBaka.DownPose", "")
     If downPose != ""
         Debug.SendAnimationEvent(_player, downPose)
+    Else
+        Debug.SendAnimationEvent(_player, "IdleForceDefaultState")
     EndIf
 EndFunction
+
+; ===================== Acheron defeat hook =====================
+
+; Fires with the EXACT victim reference, right around when AcheronNG picks a consequence for that same
+; defeat. Downed_SkyrimNet.RunConsequence() (a CK-wired quest-stage fragment, so it can't receive the
+; victim as a parameter) used to GUESS who it was for -- "is the player currently defeated-and-unheld?
+; assume it's them" -- which is wrong the instant more than one actor is ambiguously in that state at
+; once. Confirmed real bug from testing: Joylie was defeated and our consequence quest genuinely started
+; for her, but the player ALSO happened to still read Acheron.IsDefeated()=true (mid her own separate
+; cycle) with SNAcheron.Held=0 at that exact moment, so the resolver grabbed the player instead --
+; Joylie's actual defeat event was silently dropped, every time this collision happened. Stash the real
+; reference here so _ResolveVictim can just use it directly instead of guessing.
+Event OnActorDefeated(Actor akVictim)
+    If !akVictim
+        Return
+    EndIf
+    StorageUtil.SetFormValue(_player,  "SNAcheron.LastDefeatedActor", akVictim)
+    StorageUtil.SetFloatValue(_player, "SNAcheron.LastDefeatedRT", Utility.GetCurrentRealTime())
+    ; Adoption net for defeats AcheronNG never routes to our consequence at all -- confirmed real case
+    ; from testing (its log: "Looking up quest of type 7 ... No event quest found"): the player was
+    ; natively defeated, no consequence quest started, so NOTHING managed that down -- and Acheron's own
+    ; clock later stood them up on its own, which the spec forbids. Give RunConsequence a few seconds to
+    ; claim the victim the normal way first; if nobody has, adopt them into our management here.
+    ; ALL humanoids now, not just player/teammates -- confirmed gap from testing: a random (non-follower)
+    ; NPC downed this way got no "X is downed" cue at all, so the LLM never knew. Accepted coexistence
+    ; tradeoff: if some OTHER Acheron consequence mod claimed this same defeat, we can't detect that
+    ; (only our own claims set SNAcheron.Held) and will manage them on top of it -- a mod that teleports
+    ; its victims away moves them out of reach anyway, which bounds the damage.
+    If bEnabled && !_IsCreature(akVictim)
+        Utility.Wait(3.0)
+        If StorageUtil.GetIntValue(akVictim, "SNAcheron.Held", 0) != 1 \
+                && StorageUtil.GetIntValue(akVictim, "SNBaka.Locked", 0) != 1 \
+                && Acheron.IsDefeated(akVictim) && !akVictim.IsDead()
+            _Trace("defeat of " + akVictim + " was never claimed by our consequence (none selected?) -- adopting")
+            StorageUtil.SetIntValue(akVictim, "SNAcheron.Held", 1)
+            _CueDowned(akVictim)
+            RegisterForSingleUpdate(1.0)   ; kick the hold-poll so management starts promptly
+        EndIf
+    EndIf
+EndEvent
 
 ; ===================== Acheron rescue hook =====================
 
@@ -401,30 +577,41 @@ Event OnActorRescued(Actor akVictim)
     If !akVictim
         Return
     EndIf
-    ; AcheronNG fires this on ITS OWN schedule (its own internal defeat-duration clock), independent of
-    ; anything Baka is doing with this victim. If Baka still considers them a captive (SNBaka.Captive==1
-    ; -- set after an escalation scene or a Capture, cleared by Release/HelpUp/a genuine struggle-escape,
-    ; see _ForceRecover/_OnVictimWon), this rescue is premature: nothing in OUR narrative actually ended
-    ; the captivity. Redown them immediately so AcheronNG's own clock can't silently cut a captive loose
-    ; mid-scene-aftermath; Release/HelpUp/escaping remain the only real ways out.
-    If StorageUtil.GetIntValue(akVictim, "SNBaka.Captive", 0) == 1
-        _Trace("rescue for " + akVictim + " was premature (still SNBaka.Captive) -- redowning")
+    ; Explicit spec: NOBODY recovers on their own. The only sanctioned ways up are the get-up key,
+    ; being helped (HelpUp/Release/Stand Back), winning a struggle QTE, or (NPCs only) the auto-get-up
+    ; timer in _TickActor. Every one of those clears SNAcheron.Held BEFORE its RescueActor call reaches
+    ; this event -- so a rescue arriving while Held (or Baka's Captive flag) is still set can only be
+    ; AcheronNG's own internal defeat-duration clock cutting someone loose out from under us. Redown,
+    ; unconditionally -- the old "let it stand if nobody's near" branch here was itself an unsanctioned
+    ; auto-recovery and is gone. (Yes, the redown replays the collapse animation; accepted tradeoff, the
+    ; manual-hold alternative caused three separate control-lock bugs.)
+    If StorageUtil.GetIntValue(akVictim, "SNAcheron.Held", 0) == 1 || StorageUtil.GetIntValue(akVictim, "SNBaka.Captive", 0) == 1
+        ; PLAYER ONLY: AcheronNG's own defeat-duration clock retries its rescue on a cadence we don't
+        ; control, and every redown replays the collapse — fighting it forever produced a visible
+        ; endless down/up/down loop on the player (confirmed report). Redown ONCE to catch a stray
+        ; early rescue; a SECOND premature rescue in the same down cycle means Acheron insists —
+        ; accept it and recover the player properly instead of loop-fighting a clock we can't beat.
+        ; NPCs keep the strict unconditional redown: their auto-get-up ceiling bounds the worst case,
+        ; and their redowns are load-bearing during scene transitions. Skip the give-up while the
+        ; player is Locked (mid-struggle/scene) — rescues arriving there are interaction machinery,
+        ; not Acheron's clock, and the hold must survive them.
+        If akVictim == _player && StorageUtil.GetIntValue(akVictim, "SNBaka.Locked", 0) != 1
+            Int fights = StorageUtil.GetIntValue(akVictim, "SNAcheron.PrematureRescues", 0) + 1
+            StorageUtil.SetIntValue(akVictim, "SNAcheron.PrematureRescues", fights)
+            If fights >= 2
+                _Trace("premature rescue x" + fights + " for the player in one down cycle -- Acheron insists, accepting recovery instead of loop-fighting it")
+                StorageUtil.SetIntValue(akVictim, "SNBaka.Captive", 0)
+                StorageUtil.SetIntValue(akVictim, "SNAcheron.PrematureRescues", 0)
+                _Recover(akVictim)   ; clears Held first (sanctioning), stand-up + control restore + cleanup
+                Return
+            EndIf
+        EndIf
+        _Trace("rescue for " + akVictim + " was premature (still Held/Captive by us) -- redowning")
         _DownActor(akVictim)
         Return
     EndIf
-    ; Confirmed real gap from testing: a follower adopted via _ScanForUntrackedBleedout (never flagged
-    ; SNBaka.Captive -- that's only set by Baka's own escalation/capture flow) got rescued by Acheron's
-    ; own native clock while a live creature stood right next to her. Our own witness check (_NearbyThreat,
-    ; the same one _TickActor's proximity-recovery uses) never got a say, because this native rescue fires
-    ; on Acheron's own schedule and doesn't ask us first. Apply the same rule here so it doesn't matter
-    ; which of the two clocks (ours or Acheron's own) fires first.
-    If _NearbyThreat(akVictim, fNearbyRadius)
-        _Trace("rescue for " + akVictim + " was premature (someone able still nearby) -- redowning")
-        _DownActor(akVictim)
-        Return
-    EndIf
-    StorageUtil.SetIntValue(akVictim, "SNAcheron.Held", 0)
-    _Trace("released " + akVictim)
+    StorageUtil.SetIntValue(akVictim, "SNAcheron.PrematureRescues", 0)   ; clean exit -> fresh budget next cycle
+    _Trace("rescue for " + akVictim + " -- sanctioned (Held already cleared by whichever of our recovery paths did it), letting it stand")
 EndEvent
 
 ; ===================== persistent hold-poll =====================
@@ -435,11 +622,30 @@ Event OnUpdate()
     Bool anyHeld = False
 
     If bEnabled
-        _ScanForUntrackedBleedout()
+        ; (The _ScanForUntrackedBleedout cell sweep that used to run here was DELETED after the
+        ; empirical test came back empty: zero "UNTRACKED BLEEDOUT CAUGHT" hits across every logged
+        ; session — dens, camps, pits, dozens of follower downs — Acheron's hooks + our consequence/
+        ; adoption net claimed every single one. If a truly untracked bleedout ever shows up again,
+        ; the function lives in git history.)
         ; Player can be held too (GetDefeated may not list them).
         If _player && Acheron.IsDefeated(_player) && StorageUtil.GetIntValue(_player, "SNAcheron.Held", 0) == 1
             anyHeld = True
             _TickActor(_player, now)
+        ElseIf _player && StorageUtil.GetIntValue(_player, "SNAcheron.Held", 0) == 1 \
+                && !_player.IsBleedingOut() \
+                && StorageUtil.GetIntValue(_player, "SNBaka.OnGround", 0) != 1 \
+                && StorageUtil.GetIntValue(_player, "SNBaka.Locked",   0) != 1 \
+                && !_bGetUpQTERunning
+            ; Stale-state self-heal: Held says down, but NO real downed signal agrees (not Acheron-
+            ; defeated, not bleeding out, no Baka ground flag, not mid-scene, no QTE running). This is
+            ; the exact residue a recovery on the broken pre-fix build left behind (Held/Ghost never
+            ; cleared): the player walks around flagged as downed -- invulnerable (stuck Ghost), unable
+            ; to use downed-gated actions ("initiator is downed"), and unkillable-combat-locking every
+            ; enemy that swings at them. Clear it all here so an affected SAVE heals itself within one
+            ; poll tick instead of carrying the corruption forever.
+            _Trace("SELF-HEAL: player flagged Held with no real downed signal agreeing -- clearing stale Held/Essential/Ghost")
+            StorageUtil.SetIntValue(_player, "SNAcheron.Held", 0)
+            _ForceEssentialForDown(_player, False)
         EndIf
         Actor[] downed = Acheron.GetDefeated(true)
         Int i = 0
@@ -453,69 +659,34 @@ Event OnUpdate()
         EndWhile
     EndIf
 
-    ; Fast cadence while managing someone; otherwise still poll at fBleedoutScanSeconds so a fresh
-    ; vanilla bleedout (nobody else currently tracked) gets picked up by _ScanForUntrackedBleedout
-    ; promptly instead of sitting unnoticed for up to the old 15s idle interval.
+    ; Fast cadence while managing someone; slow idle heartbeat otherwise (the 3s bleedout-scan
+    ; cadence went with the scan itself — nothing needs a fast idle tick anymore).
     If anyHeld
         RegisterForSingleUpdate(5.0)
     Else
-        RegisterForSingleUpdate(fBleedoutScanSeconds)
+        RegisterForSingleUpdate(15.0)
     EndIf
 EndEvent
 
-; Vanilla bleedout (e.g. an essential follower hitting 0 HP in plain combat, via SeverActions or any
-; other mod entirely) is a completely different mechanism from Acheron's own defeat-instead-of-death
-; consequence or Baka's QTE-defeat flow — neither of which ever runs for it. _IsDownedElsewhere/
-; _IsDownedAny already treat IsBleedingOut() as downed, but nothing was actually watching for a FRESH
-; one to kick the down-cue/creature-pounce pipeline off in the first place — it only ever fired
-; reactively from our own two entry points. Sweep the player's cell each tick for anyone bleeding out
-; that neither mod already knows about, and hand them to Acheron itself (DefeatActor) instead of tracking
-; them in a separate parallel list -- used to just set SNAcheron.Held directly and keep a standalone
-; "AdoptedHeld" formlist, which meant a second, easy-to-miss code path (this whole class of actor was
-; invisible to Acheron.GetDefeated(), which is exactly how one slipped past the OnActorRescued witness
-; check before that fix). Folding them into real Acheron-defeated state means the SAME tick/rescue/
-; witness-check logic that already covers everyone else covers them too, automatically, nothing extra
-; to maintain.
-Function _ScanForUntrackedBleedout()
-    If !_player
-        Return
-    EndIf
-    Cell c = _player.GetParentCell()
-    If !c
-        Return
-    EndIf
-    Int n = c.GetNumRefs(62)   ; 62 = kCharacter
-    Int i = 0
-    While i < n
-        Actor a = c.GetNthRef(i, 62) as Actor
-        If a && a != _player && !a.IsDead() && !_IsCreature(a) && a.IsBleedingOut() \
-                && StorageUtil.GetIntValue(a, "SNAcheron.Held",  0) != 1 \
-                && StorageUtil.GetIntValue(a, "SNBaka.OnGround", 0) != 1 \
-                && StorageUtil.GetIntValue(a, "SNBaka.Locked",   0) != 1
-            _Trace(a + " found bleeding out, untracked by either mod (e.g. a follower downed in plain combat) — adopting into Acheron")
-            Acheron.DefeatActor(a)
-            StorageUtil.SetIntValue(a, "SNAcheron.Held", 1)
-            _CueDowned(a)
-        EndIf
-        i += 1
-    EndWhile
-EndFunction
-
-; Recovery model, per held actor — two independent clocks:
-;   • Every fProximityCheckSeconds (~10s): check proximity.
-;       - someone near  -> cancel any pending recovery, stay down.
-;       - nobody near, first time noticing -> start a confirm timer.
-;       - nobody near, confirm timer already running for fConfirmSeconds (~10s) -> get up, freed.
+; Recovery model, per downed actor -- proximity no longer gates recovery at all (explicit design
+; change: standing up because "nobody's near" felt arbitrary and fought the get-up key/HelpUp/struggle
+; systems that already exist for exactly this). Three independent things now:
+;   • Every fProximityCheckSeconds (~10s): check for a nearby CREATURE specifically, purely to give
+;     Baka's creature-escalation pipeline a shot -- this never grants or blocks recovery by itself.
+;   • fAutoGetUpSeconds (MCM, default 600s) hard timer: the ONLY way an abandoned victim eventually
+;     recovers on their own without the get-up key, HelpUp, or winning a struggle. Set on every fresh
+;     down (_CueDowned / Downed_SkyrimNet.RunConsequence) and reset to the full duration whenever a
+;     paired animation involving them ends (Baka's _CleanupPair) or they lose a struggle/get-up-key QTE
+;     -- being actively engaged with (win or lose) means the clock isn't the reason they're still down,
+;     so it doesn't get to expire under them mid-scene. See SNBaka.AutoGetUpDeadlineRT.
 ;   • Every fCueIntervalSeconds (~30s, separate clock): send a SHORT "still down" reminder. Purely
-;     narrative — never gates recovery, never resets the proximity/confirm timers above.
+;     narrative — never gates recovery, never touches the timer above.
 Function _TickActor(Actor a, Float now)
     ; Player-only self-recovery QTE in progress — defer entirely. Confirmed bug from testing: without
-    ; this, the independent proximity/confirm timer kept running concurrently and could recover the
-    ; player mid-QTE, before it even resolved (the timer just happened to finish first). Same "pause
-    ; the check clock" treatment as the Baka-lock defer right below.
+    ; this, the independent auto-get-up timer could recover the player mid-QTE, before it even resolved.
+    ; Same "pause the check clock" treatment as the Baka-lock defer right below.
     If a == _player && _bGetUpQTERunning
         StorageUtil.SetFloatValue(a, "SNAcheron.LastCheckRT",  now)
-        StorageUtil.SetFloatValue(a, "SNAcheron.ClearSinceRT", 0.0)
         Return
     EndIf
     ; Baka owns them while locked in one of its scenes/animations — defer. This INCLUDES the sex scene
@@ -533,7 +704,6 @@ Function _TickActor(Actor a, Float now)
         EndIf
         If (now - lockSeen) < 1200.0
             StorageUtil.SetFloatValue(a, "SNAcheron.LastCheckRT",  now)   ; pause the check clock
-            StorageUtil.SetFloatValue(a, "SNAcheron.ClearSinceRT", 0.0)   ; and any pending recovery
             Return
         EndIf
         _Trace("stuck lock on " + a + " ignored after " + (now - lockSeen) + "s — allowing recovery")
@@ -541,44 +711,46 @@ Function _TickActor(Actor a, Float now)
         StorageUtil.SetFloatValue(a, "SNAcheron.LockSeenRT", 0.0)
     EndIf
 
-    ; --- Proximity/recovery check: own fast cadence, independent of the narrative cue below. ---
-    Float lastProx     = StorageUtil.GetFloatValue(a, "SNAcheron.LastProxRT",   0.0)
-    Float pendingSince = StorageUtil.GetFloatValue(a, "SNAcheron.ClearSinceRT", 0.0)
+    ; --- Creature engagement: periodic roll giving Baka's creature pipeline a shot. Does NOT gate
+    ; recovery. This no longer pre-checks the SINGLE tracked threat for creature-ness -- confirmed
+    ; blind spot (the old trace even documented it): with a HUMAN as the tracked reference, a creature
+    ; standing right next to the same victim never got its periodic shot at all. Baka's own
+    ; _TryCreatureEscalateOnDowned does the real work anyway -- a proper creature scan (same-cell +
+    ; cross-cell), the humanoid-witness rule, per-victim throttle, scene/lock guards -- and bails
+    ; cleanly when no creature is actually around, so the roll here is purely a frequency throttle. ---
+    Float lastProx = StorageUtil.GetFloatValue(a, "SNAcheron.LastProxRT", 0.0)
     If (now - lastProx) >= fProximityCheckSeconds
         StorageUtil.SetFloatValue(a, "SNAcheron.LastProxRT", now)
-        ; A creature blocks recovery exactly like a humanoid now — it's a real threat too (it can maul
-        ; or pounce), not something to silently ignore. NPCs and the player share this one check, no
-        ; special-casing by actor type. Pure Yamete Redux style: GetDistance() against the ONE known
-        ; reference (_NearbyThreat), no scanning at all — an unrelated bystander that isn't the tracked
-        ; threat is an accepted blind spot of going this simple, same as it would be for a humanoid.
-        Actor threat = _NearbyThreat(a, fNearbyRadius)
-        If threat && _IsCreature(threat)
-            StorageUtil.SetFloatValue(a, "SNAcheron.ClearSinceRT", 0.0)
-            ; Roll every cycle the creature is here — no separate "confirm nobody" delay first, since
-            ; that delay only ever existed because creatures used to be invisible to the check above.
-            If !bCreatureHandoff
-                _Trace(a + " tracked threat " + threat + " is a creature — bCreatureHandoff is OFF, skipping engagement roll")
-            ElseIf StorageUtil.GetIntValue(_player, "SNBaka.Present", 0) != 1
-                ; Nobody's listening for SNBaka_TryCreatureOnDowned — Baka isn't installed.
-                _Trace(a + " tracked threat " + threat + " is a creature — Baka not present, skipping engagement roll")
-            Else
-                Int roll = Utility.RandomInt(1, 100)
-                If roll <= fCreatureEngageChance
-                    StorageUtil.FormListAdd(_player, "SNBaka.CreaturePounceQueue", a)
-                    SendModEvent("SNBaka_TryCreatureOnDowned", "loop")
-                    _Trace(a + " tracked threat " + threat + " is a creature — engagement roll " + roll + " <= " + fCreatureEngageChance + ", giving Baka's creature pipeline a shot")
-                Else
-                    _Trace(a + " tracked threat " + threat + " is a creature — engagement roll " + roll + " > " + fCreatureEngageChance + ", no hand-off attempt this cycle")
-                EndIf
+        Float sinceDown = now - StorageUtil.GetFloatValue(a, "SNAcheron.FreshDownRT", 0.0)
+        If !bCreatureHandoff
+            ; MCM toggle off — no creature hand-off attempts at all.
+        ElseIf StorageUtil.GetIntValue(_player, "SNBaka.Present", 0) != 1
+            ; Nobody's listening for SNBaka_TryCreatureOnDowned — Baka isn't installed.
+        ElseIf sinceDown < fFreshDownGraceDuration
+            _Trace(a + " — only " + sinceDown + "s since fresh down, need " + fFreshDownGraceDuration + "s to settle before any creature engagement")
+        Else
+            Int roll = Utility.RandomInt(1, 100)
+            If roll <= fCreatureEngageChance
+                StorageUtil.FormListAdd(_player, "SNBaka.CreaturePounceQueue", a)
+                SendModEvent("SNBaka_TryCreatureOnDowned", "loop")
+                _Trace(a + " — engagement roll " + roll + " <= " + fCreatureEngageChance + ", giving Baka's creature pipeline a shot (its own scan decides if a creature is actually near)")
             EndIf
-        ElseIf threat
-            StorageUtil.SetFloatValue(a, "SNAcheron.ClearSinceRT", 0.0)
-        ElseIf pendingSince == 0.0
-            StorageUtil.SetFloatValue(a, "SNAcheron.ClearSinceRT", now)
-            _Trace(a + " nobody near at check — confirming in " + fConfirmSeconds + "s")
-        ElseIf (now - pendingSince) >= fConfirmSeconds
-            _Trace(a + " recovering now — nothing tracked has been near through the full check+confirm window")
+        EndIf
+    EndIf
+
+    ; --- Hard auto-get-up timer: the only unattended recovery path left, and NPC-ONLY. Explicit spec:
+    ; the PLAYER never recovers on their own, full stop -- they have the get-up key, HelpUp, and
+    ; struggle QTEs; an NPC has no keyboard, so the timer stands in for the key for them. ---
+    If a != _player
+        Float deadline = StorageUtil.GetFloatValue(a, "SNBaka.AutoGetUpDeadlineRT", 0.0)
+        If deadline > 0.0 && now >= deadline
+            _Trace(a + " auto-get-up timer expired — forcing recovery")
             _Recover(a)
+            ; Hand off to Baka's own _ForceRecover -- the single reliable recovery path that actually
+            ; clears SNBaka.OnGround/restraint/controls, same mod-event pattern the get-up key's own win
+            ; branch already uses.
+            StorageUtil.FormListAdd(_player, "SNAcheron.ForceRecoverQueue", a)
+            SendModEvent("SNAcheron_RequestForceRecover")
             Return   ; freed — no need to also fire the reminder below
         EndIf
     EndIf
@@ -591,10 +763,17 @@ Function _TickActor(Actor a, Float now)
     EndIf
 EndFunction
 
-; Get a held actor up and out of Acheron.
+; Get a held actor up and out of Acheron. Called from _TickActor's confirm-clear path AND from
+; _RunGetUpQTE's win branch -- each of those already traces its OWN reason right before calling this,
+; so this function's own trace (at the end) just confirms the outcome, not why.
 Function _Recover(Actor a)
+    _Trace("_Recover ENTER: " + a)
+    ; Held MUST be cleared BEFORE the RescueActor call below fires Acheron's own OnActorRescued event --
+    ; that handler now treats "rescued while still Held" as Acheron's own clock cutting someone loose
+    ; out from under us and REDOWNS them (see OnActorRescued). Clearing first is what marks this rescue
+    ; as sanctioned. (Also a restored revert-casualty: this line was lost during the reverted local-down
+    ; experiment, which left every timer/QTE recovery still reading as down forever.)
     StorageUtil.SetIntValue(a,   "SNAcheron.Held",        0)
-    StorageUtil.SetFloatValue(a, "SNAcheron.ClearSinceRT", 0.0)
     StorageUtil.SetFloatValue(a, "SNAcheron.LastCheckRT",  0.0)
     ; The victim is actually being freed now — if Baka pacified the tracked aggressor for an escalation
     ; scene (held pacified on purpose since _EscalationCleanup, so it wouldn't re-engage the still-
@@ -607,11 +786,22 @@ Function _Recover(Actor a)
         StorageUtil.SetIntValue(trackedThreat, "SNBaka.Pacified", 0)
     EndIf
     StorageUtil.SetFormValue(a,  "SNBaka.GroundWindowAggressor", None)
-    Acheron.RescueActor(a, true)
-    ; OSimpleDefeat (a sibling mod doing the same Acheron+OStim flow) always pairs RescueActor with an
-    ; explicit ReleaseActor call — RescueActor is documented as queued/async, ReleaseActor removes pacify
-    ; immediately, so this closes the gap while the queued rescue task hasn't run yet.
-    Acheron.ReleaseActor(a)
+    ; Only call Acheron's own rescue/release if Acheron still THINKS this actor is defeated. We revive
+    ; out of Acheron immediately at detection time now (RunConsequence/_DownActor), so by the time an
+    ; actor is genuinely freed here Acheron usually doesn't consider them defeated at all anymore --
+    ; calling RescueActor/ReleaseActor on an actor it doesn't track as defeated is a call its native code
+    ; was never meant to receive, and previously left the player unable to move despite
+    ; Game.EnablePlayerControls() having run. Kept as a defensive guard for the rare case Acheron still
+    ; thinks otherwise (e.g. a defeat we haven't handed off yet).
+    If Acheron.IsDefeated(a)
+        Acheron.RescueActor(a, true)
+        ; OSimpleDefeat (a sibling mod doing the same Acheron+OStim flow) always pairs RescueActor with
+        ; an explicit ReleaseActor call — RescueActor is documented as queued/async, ReleaseActor removes
+        ; pacify immediately, so this closes the gap while the queued rescue task hasn't run yet.
+        Acheron.ReleaseActor(a)
+    Else
+        _Trace("_Recover(" + a + "): Acheron no longer considers them defeated -- skipping RescueActor/ReleaseActor")
+    EndIf
     ; Only clear our forced-Essential flag (if we set one) AFTER Acheron's own rescue has already
     ; restored them to a safe state — clearing it first, while still at defeat-low health, could let
     ; them actually die the instant the protection lifts.
@@ -636,9 +826,37 @@ Function _Recover(Actor a)
     ; the actor stays looking exactly as downed as before even though Held is now correctly cleared.
     Debug.SendAnimationEvent(a, "IdleForceDefaultState")
     a.EvaluatePackage()
+    If a == Game.GetPlayer()
+        ; Belt-and-suspenders control restore — confirmed report: recovering via the get-up key or a
+        ; follower HelpUp sometimes left the player unable to attack with a sluggish camera. This path
+        ; previously restored NOTHING itself (it relied on Acheron's RescueActor, which is even skipped
+        ; above when Acheron no longer tracks the defeat). Each symptom maps to a state someone set and
+        ; never cleared: Baka's struggle DisablePlayerControls (fighting flag), OStim's SetPlayerAIDriven
+        ; on a scene that got force-stopped, a leftover restraint/pin. All idempotent when already clean.
+        _Trace("_Recover(player): sanitize pass -- Acheron.IsDefeated now=" + Acheron.IsDefeated(a) + " (queued rescue may still be in flight if TRUE)")
+        Game.EnablePlayerControls()
+        Game.SetPlayerAIDriven(False)
+        a.SetRestrained(False)
+        a.SetDontMove(False)
+        ; Lingering Acheron PACIFY on the player is the one state none of the calls above can touch —
+        ; earlier builds pacified the player directly, it persists in the save until released, and its
+        ; native player handling blocks attack/sprint. The defeat case was already rescued+released
+        ; above; this strips the pacify-without-defeat residue. No-op on a clean player.
+        Acheron.ReleaseActor(a)
+        ; Player controls are REFCOUNTED PER SCRIPT: if BAKA disabled fighting for a struggle and its
+        ; own enable never ran (aborted path, refused scene, error mid-cleanup), NOTHING this script
+        ; calls can clear it — confirmed live: fresh pre-interaction save, one down/struggle cycle,
+        ; get-up-key recovery, attack+sprint dead. Hand the player through Baka's _ForceRecover (the
+        ; same queue the NPC auto-timer already uses) so EnablePlayerControls also runs under BAKA's
+        ; identity. No-op when Baka isn't installed.
+        If StorageUtil.GetIntValue(_player, "SNBaka.Present", 0) == 1
+            StorageUtil.FormListAdd(_player, "SNAcheron.ForceRecoverQueue", a)
+            SendModEvent("SNAcheron_RequestForceRecover")
+        EndIf
+    EndIf
     SkyrimNetApi.RegisterEvent("acheron_recovered", \
         a.GetDisplayName() + " comes to and struggles back to their feet.", a, None)
-    _Trace("recovered (nobody near through confirm): " + a)
+    _Trace("_Recover DONE: " + a + " is up")
 EndFunction
 
 ; Shared "X is down[, beaten by Y]" text — Global so Downed_SkyrimNet (the combat-defeat entry point)
@@ -670,7 +888,20 @@ EndFunction
 
 ; Creatures (no ActorTypeNPC keyword) are aggressors, never held. If the keyword failed to resolve we
 ; err on the side of "humanoid" so we don't silently stop holding everyone.
+; The keyword alone is NOT reliable: Falmer and Draugr are creature-behaving races Bethesda still tags
+; with ActorTypeNPC (the same keyword every human uses) -- confirmed real bug from testing: every
+; Falmer silently read as "not a creature" here, which meant _TickActor's periodic creature-engagement
+; roll (the thing that gives Baka's pipeline a repeated shot at a downed victim) never even considered
+; one, ever. Race-name match catches these vanilla exceptions first, same technique Baka's own
+; _CreatureAnimKey uses for the identical problem, without a hard dependency on Baka's full table.
 Bool Function _IsCreature(Actor a)
+    If !a
+        Return False
+    EndIf
+    String dispName = a.GetDisplayName()
+    If StringUtil.Find(dispName, "Falmer") >= 0 || StringUtil.Find(dispName, "Draugr") >= 0
+        Return True
+    EndIf
     If _kwNPC
         Return !a.HasKeyword(_kwNPC)
     EndIf
@@ -692,52 +923,23 @@ EndFunction
 ; The tracked reference for whoever/whatever downed this actor (SNBaka.GroundWindowAggressor — shared
 ; with Baka, set at down-time by Downed_SkyrimNet/_CueDowned/Baka's own ground window, cleared on
 ; recovery), if it's still alive, not downed itself, and within radius — else fall back to a real scan.
-; Deliberately NOT hostility-gated: this answers "is anyone able around to notice", not "is anyone
-; attacking". A non-aggressive farmer standing right there is still a witness — recovering as though
-; the subject were alone would be wrong. A creature counts exactly the same as a humanoid (see
-; _TickActor) — no type exclusion. Only dead or already-downed actors don't count.
-Actor Function _NearbyThreat(Actor akSubject, Float radius)
-    Actor threat = StorageUtil.GetFormValue(akSubject, "SNBaka.GroundWindowAggressor") as Actor
-    If threat && threat != akSubject && !threat.IsDead() && !_IsDownedElsewhere(threat) && akSubject.GetDistance(threat) < radius
-        Return threat
-    EndIf
-    ; Tracked reference missing/stale/out of range is NOT proof nobody's around -- confirmed bug from
-    ; testing: the player got auto-recovered mid-fight, standing right next to a live bandit, because
-    ; the aggressor never got tracked correctly (or had drifted off, or died and someone else took over
-    ; the fight). Fall back to the same cell-scan technique _ScanForUntrackedBleedout already uses
-    ; instead of trusting a single reference to mean "safe".
-    Return _ScanNearbyThreat(akSubject, radius)
-EndFunction
-
-Actor Function _ScanNearbyThreat(Actor akSubject, Float radius) Global
-    Cell c = akSubject.GetParentCell()
-    If c
-        Int n = c.GetNumRefs(62)   ; 62 = kCharacter
-        Int i = 0
-        While i < n
-            Actor a = c.GetNthRef(i, 62) as Actor
-            If a && a != akSubject && !a.IsDead() && !_IsDownedElsewhere(a) && akSubject.GetDistance(a) < radius
-                Return a   ; able and present is enough -- hostility isn't the question here
-            EndIf
-            i += 1
-        EndWhile
-    EndIf
-    ; Confirmed real gap from testing: a downed actor got auto-recovered with 3 falmers actually standing
-    ; nearby -- same-cell-only sweep is blind to anyone in an adjacent linked cell, and falmer dens (like
-    ; most interior dungeon complexes) are almost always split across multiple cells. Baka's own
-    ; _TryCreatureEscalateOnDowned already solves this exact blind spot with the same native query; mirror
-    ; it here instead of trusting the same-cell sweep alone to mean "nobody's around".
-    Actor crossCell = Game.FindClosestActorFromRef(akSubject, radius)
-    If crossCell && crossCell != akSubject && !crossCell.IsDead() && !_IsDownedElsewhere(crossCell)
-        Return crossCell
-    EndIf
-    Return None
-EndFunction
+; (_NearbyThreat/_ScanNearbyThreat deleted — audit-confirmed dead since the strict three-condition
+; recovery rework removed the "nobody around" auto-release they served; recovery is HelpUp / key /
+; QTE win / NPC timer now, none of which ask who's nearby.)
 
 ; Borrowed from the Surrender mod's own proven technique (DBSurrenderActive.psc), same shared
 ; SNBaka.EssentialForcedByUs key Baka's own copy of this uses — whichever mod's _Recover actually runs
 ; is the one that clears it, regardless of which mod applied it. Confirmed real gap otherwise: nothing
 ; stopped a downed/held victim from just dying to a stray follow-up hit while helpless.
+; Also Ghosts them for the SAME duration -- confirmed from testing: Essential alone stops death but
+; not damage, so a downed victim could still be visibly attacked (and staggered/hurt) by anyone whose
+; AI wasn't actively held for an in-progress paired animation (Baka's own aggro-cloak only runs DURING
+; a struggle/scene, not through the whole "downed and waiting to be picked up" window this covers).
+; We can't make other actors stop CHOOSING to swing at a downed victim without touching their own AI
+; state persistently (a bigger, separate change) -- Ghost at least means those swings can't actually
+; hurt them in the meantime. Never applied to the player during active paired-animation positioning
+; (_SetupPair deliberately skips it there, for camera/ragdoll reasons) -- this is a different, simpler
+; context (lying in a down pose, not being repositioned), so it's safe here even for the player.
 Function _ForceEssentialForDown(Actor ak, Bool abForce)
     If !ak
         Return
@@ -747,13 +949,26 @@ Function _ForceEssentialForDown(Actor ak, Bool abForce)
         Return
     EndIf
     If abForce
-        If !bse.IsEssential() && !bse.IsProtected()
-            bse.SetEssential(True)
-            StorageUtil.SetIntValue(ak, "SNBaka.EssentialForcedByUs", 1)
+        ; NO forced protection anymore -- explicit spec change (mirrors Baka's copy): a downed actor
+        ; lives or dies by their own BASE flags. Base Essential/Protected keep vanilla immunities;
+        ; everyone else can be finished while down by accumulated damage from anything, and a single
+        ; PLAYER hit executes them outright (Baka's OnPlayerHitActor). Call sites kept as the policy
+        ; point in case this changes again.
+    Else
+        If StorageUtil.GetIntValue(ak, "SNBaka.ProtectForcedByUs", 0) == 1
+            bse.SetProtected(False)
+            StorageUtil.SetIntValue(ak, "SNBaka.ProtectForcedByUs", 0)
         EndIf
-    ElseIf StorageUtil.GetIntValue(ak, "SNBaka.EssentialForcedByUs", 0) == 1
-        bse.SetEssential(False)
-        StorageUtil.SetIntValue(ak, "SNBaka.EssentialForcedByUs", 0)
+        ; Backward-compat restores for state left by earlier builds (Essential-forcing version, and
+        ; the down-state Ghost) so an in-flight save heals on its next recovery.
+        If StorageUtil.GetIntValue(ak, "SNBaka.EssentialForcedByUs", 0) == 1
+            bse.SetEssential(False)
+            StorageUtil.SetIntValue(ak, "SNBaka.EssentialForcedByUs", 0)
+        EndIf
+        If StorageUtil.GetIntValue(ak, "SNAcheron.GhostForcedByUs", 0) == 1
+            ak.SetGhost(False)
+            StorageUtil.SetIntValue(ak, "SNAcheron.GhostForcedByUs", 0)
+        EndIf
     EndIf
 EndFunction
 
@@ -764,24 +979,36 @@ Function _CueDowned(Actor a)
     Float now = Utility.GetCurrentRealTime()
     StorageUtil.SetFloatValue(a, "SNAcheron.LastCheckRT",  now)
     StorageUtil.SetFloatValue(a, "SNAcheron.LastProxRT",   now)
-    StorageUtil.SetFloatValue(a, "SNAcheron.ClearSinceRT", 0.0)
+    ; Hard auto-get-up ceiling for this fresh down -- see fAutoGetUpSeconds and _TickActor.
+    StorageUtil.SetFloatValue(a, "SNBaka.AutoGetUpDeadlineRT", now + fAutoGetUpSeconds)
+    ; Marks the moment of a genuinely FRESH down -- see fFreshDownGraceDuration. Read by both this
+    ; script's own _TickActor and Baka's _TryCreatureEscalateOnDowned (shared key, no hard dependency).
+    StorageUtil.SetFloatValue(a, "SNAcheron.FreshDownRT", now)
     ; Track whoever/whatever downed them — same shared key Baka's own ground window sets for its
     ; aggressor (SNBaka.GroundWindowAggressor). Lets the proximity/creature checks below do a plain
     ; GetDistance() against one known reference instead of scanning (Yamete Redux's approach).
-    ; PREFER the already-tracked reference over a fresh GetCombatTarget() call: for the player, that's
-    ; SNAcheron_PlayerAlias's OnHit hook — an actual confirmed hit, ground truth — which is more
-    ; trustworthy than GetCombatTarget()'s AI-internal targeting state. Only fall back to
-    ; GetCombatTarget() when nothing's tracked yet (the normal case for NPC victims, who have no hit
-    ; hook), the tracked actor died, or the tracked hit is stale (60s+ old — an ancient, unrelated
-    ; scuffle shouldn't outrank a fresh combat target if one's actually available).
+    ; PREFER the already-tracked reference over a fresh lookup. Only fall back when nothing's tracked
+    ; yet, the tracked actor died, or the tracked hit is stale (60s+ old — an ancient, unrelated scuffle
+    ; shouldn't outrank a fresh combat target if one's actually available).
     Actor atk = StorageUtil.GetFormValue(a, "SNBaka.GroundWindowAggressor") as Actor
     Float lastHit = StorageUtil.GetFloatValue(a, "SNBaka.LastHitRT", 0.0)
     Bool trackedFresh = atk && !atk.IsDead() && (now - lastHit) < 60.0
     If !trackedFresh
-        Actor freshAtk = a.GetCombatTarget()
-        If freshAtk
-            atk = freshAtk
+        ; SNBakaUI.GetLastHitAggressor is the native TESHitEvent cache -- ground truth for a follower
+        ; too, not just the player. Confirmed real bug from testing (see Downed_SkyrimNet.RunConsequence
+        ; for the fuller story): GetCombatTarget() can read None for a follower at the exact moment
+        ; Acheron's own defeat-interception fires, even though a creature visibly just hit them (native
+        ; log confirms it). Try the cache first; only fall back to GetCombatTarget() if nothing's cached.
+        Actor cached = SNBakaUI.GetLastHitAggressor(a)
+        If cached && !cached.IsDead()
+            atk = cached
             StorageUtil.SetFormValue(a, "SNBaka.GroundWindowAggressor", atk)
+        Else
+            Actor freshAtk = a.GetCombatTarget()
+            If freshAtk
+                atk = freshAtk
+                StorageUtil.SetFormValue(a, "SNBaka.GroundWindowAggressor", atk)
+            EndIf
         EndIf
     EndIf
     ; Vanilla Activate (E) refuses to prompt on any actor still flagged IsInCombat() —
@@ -826,5 +1053,9 @@ EndFunction
 ; Acheron MCM pages, easy to flip the wrong one) and every test session this far showed zero trace
 ; output despite being told it was enabled. Always-on removes that variable entirely.
 Function _Trace(String s)
-    Debug.Trace("[SNAcheron] " + s)
+    ; Gated on the MCM "Enable Debug Logging" toggle (SNAcheron.DebugLog, read each _LoadSettings) —
+    ; the synchronized log-file write is the expensive part on a starved VM; skip it when off.
+    If _bDebugLog
+        Debug.Trace("[SNAcheron] " + s)
+    EndIf
 EndFunction
