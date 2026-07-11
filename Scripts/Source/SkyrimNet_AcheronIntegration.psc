@@ -659,12 +659,12 @@ Event OnUpdate()
         EndWhile
     EndIf
 
-    ; Fast cadence while managing someone; slow idle heartbeat otherwise (the 3s bleedout-scan
-    ; cadence went with the scan itself — nothing needs a fast idle tick anymore).
+    ; Fast cadence only while actually managing someone. When idle, DON'T re-arm at all — every
+    ; down-entry point kicks this poll directly (OnDownRequest / the adoption net both call
+    ; RegisterForSingleUpdate(1.0)), and OnUpdateGameTime's keepalive re-arms it periodically as the
+    ; safety net for the known "bridge goes dark" failure mode. Idle cost: zero self-driven ticks.
     If anyHeld
         RegisterForSingleUpdate(5.0)
-    Else
-        RegisterForSingleUpdate(15.0)
     EndIf
 EndEvent
 
