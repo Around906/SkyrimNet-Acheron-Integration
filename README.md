@@ -11,7 +11,7 @@
 > ⚠️ **Adult-adjacent content.** This addon manages a defeated/helpless hold state that other NSFW
 > addons (e.g. Baka Integration) can act on. It does not itself play sexual content.
 
-See [CHANGELOG.md](CHANGELOG.md) for release history. Current version: **v1.1.0**.
+See [CHANGELOG.md](CHANGELOG.md) for release history. Current version: **v1.2.0**.
 
 ---
 
@@ -36,6 +36,10 @@ narrates it through SkyrimNet instead of silently teleporting/fading them.
   - **NPCs only**: an MCM auto-get-up timer (default 600 s) caps how long an abandoned, unattended
     down can last — it resets whenever someone interacts with the victim, so it never expires
     mid-scene. The player never auto-recovers.
+  - That timer is also **witness-gated**: it won't fire while anyone able-bodied (the player
+    included) is standing within ~7m — it just postpones a minute at a time until nobody's around.
+  - A companion mod's **tied/bound state** (e.g. Baka Integration's Tie Up) suspends the timer
+    entirely — bound victims recover on the tie's own clock, not the auto-get-up one.
 - **Keeps combat off them** while held, through Acheron's own defeat state — attackers disengage,
   and lingering combat locks on the body are actively cleared. Deliberately **no artificial
   invulnerability** beyond that: the downed keep their vanilla mortality by design.

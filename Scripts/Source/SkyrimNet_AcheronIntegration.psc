@@ -61,6 +61,7 @@ Bool    _bGetUpQTEComplete
 Bool    _bGetUpQTEWon
 Bool    _bGetUpKeyHeld   ; drives _RunGetUpChargeHud's poll loop -- see OnKeyDown/OnKeyUp
 Bool    _bDebugLog = True    ; mirrors SNAcheron.DebugLog (MCM) -- gates _Trace
+Float   _fLastCombatRT       ; last time the player was seen in combat -- scopes the bleedout net
 
 ; ===================== registration + self-heal =====================
 
@@ -622,11 +623,19 @@ Event OnUpdate()
     Bool anyHeld = False
 
     If bEnabled
-        ; (The _ScanForUntrackedBleedout cell sweep that used to run here was DELETED after the
-        ; empirical test came back empty: zero "UNTRACKED BLEEDOUT CAUGHT" hits across every logged
-        ; session — dens, camps, pits, dozens of follower downs — Acheron's hooks + our consequence/
-        ; adoption net claimed every single one. If a truly untracked bleedout ever shows up again,
-        ; the function lives in git history.)
+        ; Vanilla-bleedout net, REINSTATED but combat-scoped. The permanent version was deleted after
+        ; an empty empirical test — and one session later the case it guarded appeared: a civilian
+        ; NPC (Lani) whose defeat Acheron's kill-hook never sees (essentials never take the killing
+        ; blow) entered VANILLA bleedout, invisible to both mods, and vanilla stood her back up in
+        ; seconds ("resurrected instantly"). Bleedouts can only BEGIN during a fight, so the net now
+        ; runs only while combat is live or within 15s of it ending — idle cost stays zero, and the
+        ; player alias kicks this poll the instant combat starts so the first scan isn't late.
+        If _player.IsInCombat()
+            _fLastCombatRT = now
+        EndIf
+        If _player.IsInCombat() || (now - _fLastCombatRT) < 15.0
+            _ScanForUntrackedBleedout()
+        EndIf
         ; Player can be held too (GetDefeated may not list them).
         If _player && Acheron.IsDefeated(_player) && StorageUtil.GetIntValue(_player, "SNAcheron.Held", 0) == 1
             anyHeld = True
@@ -659,14 +668,39 @@ Event OnUpdate()
         EndWhile
     EndIf
 
-    ; Fast cadence only while actually managing someone. When idle, DON'T re-arm at all — every
-    ; down-entry point kicks this poll directly (OnDownRequest / the adoption net both call
-    ; RegisterForSingleUpdate(1.0)), and OnUpdateGameTime's keepalive re-arms it periodically as the
-    ; safety net for the known "bridge goes dark" failure mode. Idle cost: zero self-driven ticks.
-    If anyHeld
+    ; Self-arm while managing someone OR while the combat-scoped bleedout net is active. When truly
+    ; idle, DON'T re-arm at all — down-event kicks, the player alias's combat-start kick, and
+    ; OnUpdateGameTime's keepalive own liveness. Idle cost: zero self-driven ticks.
+    If anyHeld || _player.IsInCombat() || (now - _fLastCombatRT) < 15.0
         RegisterForSingleUpdate(5.0)
     EndIf
 EndEvent
+
+; Vanilla bleedout (an essential/civilian NPC hit to 0 HP — the engine diverts them to bleedout
+; BEFORE any killing blow, so Acheron's kill-intercept never fires and neither mod ever hears about
+; it) — sweep the loaded area for anyone bleeding out that nobody tracks and fold them into Acheron,
+; so the same hold/recovery/witness rules cover them too. Runs only during/just after combat.
+Function _ScanForUntrackedBleedout()
+    Actor[] loaded = PO3_SKSEFunctions.GetActorsByProcessingLevel(0)
+    Int i = 0
+    While i < loaded.Length
+        Actor a = loaded[i]
+        ; !Acheron.IsDefeated: an actor Acheron already tracks is NOT untracked — keeps our own
+        ; async handoffs and Acheron's fresh defeats from being double-claimed mid-transition.
+        If a && a != _player && !a.IsDead() && !_IsCreature(a) && a.IsBleedingOut() \
+                && !Acheron.IsDefeated(a) \
+                && StorageUtil.GetIntValue(a, "SNAcheron.Held",  0) != 1 \
+                && StorageUtil.GetIntValue(a, "SNBaka.OnGround", 0) != 1 \
+                && StorageUtil.GetIntValue(a, "SNBaka.Locked",   0) != 1 \
+                && a.GetDistance(_player) < 4000.0
+            _Trace("UNTRACKED BLEEDOUT CAUGHT: " + a + " (essential=" + a.GetActorBase().IsEssential() + ") — vanilla bleedout invisible to Acheron; adopting so they stay down under our rules")
+            Acheron.DefeatActor(a)
+            StorageUtil.SetIntValue(a, "SNAcheron.Held", 1)
+            _CueDowned(a)
+        EndIf
+        i += 1
+    EndWhile
+EndFunction
 
 ; Recovery model, per downed actor -- proximity no longer gates recovery at all (explicit design
 ; change: standing up because "nobody's near" felt arbitrary and fought the get-up key/HelpUp/struggle
@@ -711,6 +745,20 @@ Function _TickActor(Actor a, Float now)
         StorageUtil.SetFloatValue(a, "SNAcheron.LockSeenRT", 0.0)
     EndIf
 
+    ; --- Pose-reassertion net: reported cause is "Too Tired To Move", which forces its own animation
+    ; onto a downed actor for a while right after an OStim scene ends, silently overwriting our down/
+    ; tied pose the instant SNBaka.Locked clears. Resend the SAME pose every ~15s so it wins the fight
+    ; back instead of the actor visibly drifting into someone else's forced animation. Cheap: same
+    ; event we already sent once, just repeated -- and it's a no-op once nothing else is stomping it. ---
+    String pose = StorageUtil.GetStringValue(a, "SNBaka.DownPose", "")
+    If pose != ""
+        Float lastPoseSent = StorageUtil.GetFloatValue(a, "SNAcheron.LastPoseSentRT", 0.0)
+        If (now - lastPoseSent) >= 15.0
+            StorageUtil.SetFloatValue(a, "SNAcheron.LastPoseSentRT", now)
+            Debug.SendAnimationEvent(a, pose)
+        EndIf
+    EndIf
+
     ; --- Creature engagement: periodic roll giving Baka's creature pipeline a shot. Does NOT gate
     ; recovery. This no longer pre-checks the SINGLE tracked threat for creature-ness -- confirmed
     ; blind spot (the old trace even documented it): with a HUMAN as the tracked reference, a creature
@@ -744,6 +792,38 @@ Function _TickActor(Actor a, Float now)
     If a != _player
         Float deadline = StorageUtil.GetFloatValue(a, "SNBaka.AutoGetUpDeadlineRT", 0.0)
         If deadline > 0.0 && now >= deadline
+            ; TIED prisoners never auto-recover — the tie runs on its own GAME-hours clock (Baka's
+            ; TieUp action sets SNBaka.Tied/TiedUntilGT). While bound: keep re-checking quietly.
+            ; Once it lapses: the bindings loosen back to a NORMAL down with a fresh full timer.
+            If StorageUtil.GetIntValue(a, "SNBaka.Tied", 0) == 1
+                If Utility.GetCurrentGameTime() < StorageUtil.GetFloatValue(a, "SNBaka.TiedUntilGT", 0.0)
+                    StorageUtil.SetFloatValue(a, "SNBaka.AutoGetUpDeadlineRT", now + 60.0)
+                    Return
+                EndIf
+                StorageUtil.SetIntValue(a, "SNBaka.Tied", 0)
+                StorageUtil.SetFloatValue(a, "SNBaka.TiedUntilGT", 0.0)
+                StorageUtil.SetStringValue(a, "SNBaka.DownPose", "")
+                Debug.SendAnimationEvent(a, "BleedoutStart")
+                StorageUtil.SetFloatValue(a, "SNBaka.AutoGetUpDeadlineRT", now + fAutoGetUpSeconds)
+                _Trace(a + " tie lapsed on its own — bindings loosen, back to a normal down with a fresh timer")
+                Return
+            EndIf
+            ; WITNESS GATE (explicit spec: "they should not be able to get up if somebody able is
+            ; around"): the unattended-recovery timer only fires when nobody able is nearby. Any
+            ; live, standing actor within ~700 units — the player very much included — postpones it
+            ; a minute at a time.
+            Actor[] loadedW = PO3_SKSEFunctions.GetActorsByProcessingLevel(0)
+            Int wi = 0
+            While wi < loadedW.Length
+                Actor w = loadedW[wi]
+                If w && w != a && !w.IsDead() && !w.IsBleedingOut() \
+                        && StorageUtil.GetIntValue(w, "SNAcheron.Held", 0) != 1 && w.GetDistance(a) < 700.0
+                    StorageUtil.SetFloatValue(a, "SNBaka.AutoGetUpDeadlineRT", now + 60.0)
+                    _Trace(a + " auto-get-up postponed — " + w + " is able and nearby")
+                    Return
+                EndIf
+                wi += 1
+            EndWhile
             _Trace(a + " auto-get-up timer expired — forcing recovery")
             _Recover(a)
             ; Hand off to Baka's own _ForceRecover -- the single reliable recovery path that actually

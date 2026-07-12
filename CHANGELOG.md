@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.2.0
+
+**Tied-prisoner awareness.** The auto-get-up timer now recognizes a companion mod's "tied" state
+(e.g. Baka Integration's Tie Up / Untie actions): a bound victim never auto-recovers on the timer —
+the tie runs on its own game-time clock instead, and only lapses into a normal down (fresh timer)
+once that clock expires on its own.
+
+**Witness-gated auto-recovery.** The unattended NPC auto-get-up timer no longer fires while anyone
+able-bodied — the player included — is standing within ~7m of the victim; it postpones a minute at
+a time instead. An abandoned down only truly recovers once nobody's around to notice.
+
+**Vanilla-bleedout net, reinstated.** Deleted in v1.1.0 as a dead code path after an empirical test
+caught nothing — then reappeared as "an NPC recovers instantly": an essential/civilian actor's
+vanilla bleedout, which Acheron's kill-hook never sees (essentials never take the killing blow),
+now gets folded into the same hold/recovery/witness rules as everyone else. Combat-scoped this
+time (only runs during a fight or within 15s of one ending), so idle cost stays zero; the player
+alias kicks the poll the instant combat starts so the very first bleedout isn't missed.
+
+**Pose-reassertion net.** Some third-party animation mods (reported: "Too Tired To Move") force
+their own idle onto a downed actor for a while, silently overriding the down/tied pose the moment
+a scene ends. The hold-poll now resends the same pose every ~15s for as long as an actor is down,
+so it wins the pose back instead of the actor visibly drifting into someone else's forced idle.
+
+**Idle heartbeat removed entirely.** The old always-on keepalive poll is gone — the hold-poll now
+only self-arms while actually managing someone or scoped to the combat-bleedout window; down-events
+and the combat-start kick own its liveness from cold. Idle cost is genuinely zero self-driven ticks.
+
 ## v1.1.0
 
 **Strict sanctioned recovery.** Nobody recovers "because nobody's around" anymore — the proximity
