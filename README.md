@@ -43,9 +43,10 @@ narrates it through SkyrimNet instead of silently teleporting/fading them.
 - **Keeps combat off them** while held, through Acheron's own defeat state — attackers disengage,
   and lingering combat locks on the body are actively cleared. Deliberately **no artificial
   invulnerability** beyond that: the downed keep their vanilla mortality by design.
-- **Optional creature hand-off**: if a beast is nearby when a hold starts (or reopens on recovery,
-  at a configurable chance), it can hand the victim to a compatible creature-encounter pipeline
-  instead of just standing them back up.
+- **Optional creature hand-off** — periodically offers a nearby beast the chance to claim a downed
+  victim instead of a clean recovery. This mod only provides the *hook*: a `SNBaka_TryCreatureOnDowned`
+  event fired at a configurable chance/interval, and nobody listens for it unless Baka Integration
+  is installed (see below — this one's effectively Baka-only in practice).
 
 ## What to expect
 
@@ -60,10 +61,11 @@ actually narrate and let characters react to. A few concrete scenarios:
 - **You watch someone else lose one.** Two NPCs fight near you and one goes down — you're not
   involved, but you'll see it narrated ("X stands over the beaten Y") and can choose to intervene
   or just watch it play out.
-- **A beast is nearby when someone drops.** Instead of a clean recovery, there's a chance (tunable
-  in the MCM, off by default territory if you set it to 0) the downed victim gets handed to a
-  creature encounter instead of just standing back up — repeatable, so it can genuinely keep
-  happening as long as the chance keeps hitting and nothing resolves it.
+- **A beast is nearby when someone drops** *(requires Baka Integration — see below)*. Instead of a
+  clean recovery, there's a chance (tunable in the MCM, off by default territory if you set it to 0)
+  the downed victim gets handed to a creature encounter instead of just standing back up —
+  repeatable, so it can genuinely keep happening as long as the chance keeps hitting and nothing
+  resolves it.
 - **You're stuck and want out.** Nobody's helping you up — hold the get-up key (`,` by default) for
   3 seconds and take your chances on a self-rescue QTE. Available any time you're simply downed;
   only an actively running struggle or scene (which has its own QTE) takes precedence over it.
@@ -97,7 +99,7 @@ actually narrate and let characters react to. A few concrete scenarios:
 
 **Optional (degrades gracefully if absent)**
 - **Acheron Extension Library** *(Nexus link TBD)* / [Flash Games – Struggling QTE](https://www.nexusmods.com/skyrimspecialedition/mods/121909) — powers the get-up hotkey's self-rescue minigame. Without it, the QTE simply fails to start (no crash) and that one recovery path is unavailable; HelpUp and the NPC auto-get-up timer still work.
-- [PrismaUI](https://www.nexusmods.com/skyrimspecialedition/mods/121603) + [Baka Integration](https://github.com/Around906/SkyrimNet-Baka-Integration-NSFW-Interactions)'s plugin — render the get-up key's hold-to-charge bar. Without them the key works identically; you just don't see the bar filling.
+- [PrismaUI](https://www.nexusmods.com/skyrimspecialedition/mods/148718) + [Baka Integration](https://github.com/Around906/SkyrimNet-Baka-Integration-NSFW-Interactions)'s plugin — render the get-up key's hold-to-charge bar. Without them the key works identically; you just don't see the bar filling.
 
 ## Recommended companion
 
@@ -111,8 +113,17 @@ encounters get handed between the two automatically.
 (`SNBaka.Present`) and only ever talks to it through shared StorageUtil keys and mod events —
 never a hard script reference. Install just this one and downed actors are still tracked, narrated,
 protected, and recoverable; install just Baka and its own QTE-based defeats are still fully handled
-by itself. Install both and they hand a downed victim back and forth, coordinating on creature
-encounters too — but neither requires the other.
+by itself.
+
+**Creature escalation specifically is Baka's job, not this mod's.** This bridge only fires a
+periodic "offer this downed victim to a nearby creature" event — it doesn't identify which
+creatures are eligible, run any struggle, or play any animation. That's a deliberate split:
+SkyrimNet's own actor detection misses a lot of creatures outright (many aren't recognized as
+"actors" it tracks at all), so making creature encounters work reliably required a hand-built
+per-species allowlist and animation-availability fallback logic on top of that gap — a fair amount
+of the hardest work in this whole system. That logic lives entirely in Baka Integration. Without
+Baka installed, the creature hand-off hook exists but nothing answers it, so it never does
+anything observable in-game.
 
 ## Installation
 
@@ -125,13 +136,15 @@ encounters too — but neither requires the other.
 
 - **Enabled** — master on/off switch
 - **Reminder Cue Interval** — how often the "still downed" narrator reminder re-fires
-- **Creature Check Interval** — how often a nearby creature gets offered a shot at a downed victim
+- **Creature Check Interval** — how often the creature hand-off hook fires *(no effect without Baka
+  Integration installed — see Recommended companion above)*
 - **Auto Get-Up Timer** — NPCs only: the ceiling on an abandoned down (default 600 s); resets on
   every interaction with the victim, and never applies to the player
 - **Get-Up Key** — rebind the self-rescue hotkey (default `,`, hold 3s)
 - **Creature Pounce On Recovery** — allow a nearby beast to re-engage instead of a clean recovery
+  *(Baka-dependent, see above)*
 - **Creature Engagement Chance** — how often that hand-off is offered (0–100%); at 100% this loops
-  indefinitely by design
+  indefinitely by design *(Baka-dependent, see above)*
 - **Enable Debug Logging** — write detailed traces to the Papyrus log; keep ON while reporting
   issues, OFF for the lightest possible footprint
 
